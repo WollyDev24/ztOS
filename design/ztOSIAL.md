@@ -138,7 +138,7 @@ remove anything.
 
 | Interface | Required | Covers | Generic backend | S9 backend (today's code) |
 |---|---|---|---|---|
-| `Device1` | yes | model, codename, manifest, capabilities, form factor, scale | from manifest | from manifest |
+| `Device1` | yes | model, codename, processor and GPU names, manifest, capabilities, form factor, scale | from manifest | from manifest |
 | `Power1` | yes | battery (capacity, current, voltage, temperature, status), charger (online, type, input limit), charge control | `power_supply` class | max1720x + max77705, `zrn-charge`, `zboot-charge-hold` |
 | `Perf1` | yes | CPU topology and frequency tables, per-cluster caps by cores online, cores that must stay online, idle-state constraints, thermal sensors and trip points, GPU devfreq node | cpufreq, thermal, devfreq; conservative caps | `s9p_cpufreq`, `zrn-hotplug`, `zrn-cpuidle` (mask 0x0c), big-core caps |
 | `Display1` | yes | brightness on a 0..1 perceptual scale to the panel's units, panel power, ambient-light curve | `backlight` class, linear | `ztos-panel-bl`, AOR table, `ztos-panel-selfmask` |

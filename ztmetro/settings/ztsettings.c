@@ -6,7 +6,7 @@
  * Designed in the authentic Windows Phone 8.1 Metro aesthetic.
  * All settings pages feature 60 FPS turnstile/slide page transitions,
  * animated toggle switches, interactive sliders, and live hardware telemetry
- * for the Samsung Galaxy S9 (SM-G960N starlte, Exynos 9810, Mali-G72).
+ * read from the kernel and from ztOSIAL (the chips' names: Device1.Soc, .Gpu).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -342,6 +342,76 @@ static void read_sys_file(const char *path, char *out, size_t size) {
 		}
 		fclose(f);
 	}
+}
+
+/* ---- what this phone's chips are -------------------------------------------
+ * The names come from ztOSIAL (Device1.Soc and .Gpu, the device manifest's
+ * [device] soc and gpu); the clusters and frequencies from the kernel. */
+
+static const char *chip_name(const char *property, char *cache, size_t size, bool *asked,
+			     const char *fallback) {
+	if (!*asked) {
+		*asked = true;
+		cache[0] = 0;
+#ifdef HAVE_ZTOS_IAL
+		if (ztos_ial_get_string(NULL, "Device1", property, cache, size) < 0) cache[0] = 0;
+#else
+		(void)property;
+#endif
+		if (!cache[0]) snprintf(cache, size, "%s", fallback);
+	}
+	return cache;
+}
+
+static const char *soc_name(void) {
+	static char name[96];
+	static bool asked;
+	return chip_name("Soc", name, sizeof(name), &asked, "Processor");
+}
+
+static const char *gpu_name(void) {
+	static char name[96];
+	static bool asked;
+	return chip_name("Gpu", name, sizeof(name), &asked, "GPU");
+}
+
+/* one cpufreq policy: its cores ("0-3") and its range, in kHz */
+struct cpu_cluster {
+	int policy;
+	char cores[32];
+	long min_khz, max_khz;
+};
+
+static int cpu_clusters(struct cpu_cluster *out, int max) {
+	int n = 0;
+	for (int p = 0; p < 64 && n < max; p++) {
+		char path[96], buf[128];
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpufreq/policy%d/related_cpus", p);
+		read_sys_file(path, buf, sizeof(buf));
+		if (!buf[0]) continue;
+		struct cpu_cluster *c = &out[n++];
+		c->policy = p;
+		/* "4 5 6 7" -> "4-7" when contiguous, else as it is */
+		int first = -1, last = -1, count = 0, contiguous = 1;
+		for (char *s = buf, *end; *s; s = end) {
+			long v = strtol(s, &end, 10);
+			if (end == s) break;
+			if (first < 0) first = (int)v;
+			else if (v != last + 1) contiguous = 0;
+			last = (int)v;
+			count++;
+		}
+		if (count > 1 && contiguous) snprintf(c->cores, sizeof(c->cores), "cores %d-%d", first, last);
+		else if (count == 1) snprintf(c->cores, sizeof(c->cores), "core %d", first);
+		else snprintf(c->cores, sizeof(c->cores), "cores %s", buf);
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_min_freq", p);
+		read_sys_file(path, buf, sizeof(buf));
+		c->min_khz = atol(buf);
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_max_freq", p);
+		read_sys_file(path, buf, sizeof(buf));
+		c->max_khz = atol(buf);
+	}
+	return n;
 }
 
 /* The whole UI's animation speed, percent of what was measured on the Lumia */
@@ -1062,13 +1132,16 @@ static double draw_main(cairo_t *cr) {
 		app.battery_saver ? "battery saver on" : "profiles, boost, sleep");
 	y = zmc_entry(cr, y, "power management", detail, ACT_OPEN_PAGE, PAGE_POWER);
 
-	snprintf(detail, sizeof(detail), "Exynos 9810 (8 cores), %s", app.cpu_gov);
+	snprintf(detail, sizeof(detail), "%s (%ld cores), %s", soc_name(),
+		sysconf(_SC_NPROCESSORS_CONF), app.cpu_gov);
 	y = zmc_entry(cr, y, "processor", detail, ACT_OPEN_PAGE, PAGE_CPU);
 
-	snprintf(detail, sizeof(detail), "3.5 GB RAM, swappiness %d", app.swappiness);
+	struct sysinfo si;
+	double ram_gb = sysinfo(&si) == 0 ? (double)si.totalram * si.mem_unit / (1024.0 * 1024 * 1024) : 0;
+	snprintf(detail, sizeof(detail), "%.1f GB RAM, swappiness %d", ram_gb, app.swappiness);
 	y = zmc_entry(cr, y, "virtual memory", detail, ACT_OPEN_PAGE, PAGE_VM);
 
-	snprintf(detail, sizeof(detail), "Mali-G72 MP18 (%s), 60 FPS", app.gpu_gov);
+	snprintf(detail, sizeof(detail), "%s (%s)", gpu_name(), app.gpu_gov);
 	y = zmc_entry(cr, y, "graphics", detail, ACT_OPEN_PAGE, PAGE_GPU);
 
 	y = zmc_entry(cr, y, "date + region", "date, time zone and regional formats", ACT_OPEN_PAGE, PAGE_DATE);
@@ -2828,34 +2901,33 @@ static double draw_battery(cairo_t *cr) {
 static double draw_cpu(cairo_t *cr) {
 	double y = zmc_header(cr, "processor");
 
-	char p0_f[32], p4_f[32], load[64];
-	read_sys_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq", p0_f, sizeof(p0_f));
-	read_sys_file("/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq", p4_f, sizeof(p4_f));
+	char load[64];
 	read_sys_file("/proc/loadavg", load, sizeof(load));
-	double f0 = p0_f[0] ? atoi(p0_f) / 1000.0 : 1794.0;
-	double f4 = p4_f[0] ? atoi(p4_f) / 1000.0 : 2704.0;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "SoC Architecture", FONT_REGULAR, 13, MARGIN, y, 0);
+	zmc_text(cr, "SoC", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "Samsung Exynos 9810 (10nm LPP)", FONT_SEMILIGHT, 20, MARGIN, y + 18, 0);
+	zmc_text(cr, soc_name(), FONT_SEMILIGHT, 20, MARGIN, y + 18, 0);
 	y += 56;
 
-	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "LITTLE Cluster (Cores 0-3, Cortex-A55)", FONT_REGULAR, 13, MARGIN, y, 0);
-	char c0_str[64];
-	snprintf(c0_str, sizeof(c0_str), "%.0f MHz (350 - 1794 MHz)", f0);
-	zmc_fg(cr);
-	zmc_text(cr, c0_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
-	y += 52;
-
-	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "BIG Cluster (Cores 4-7, M3 Cheetah)", FONT_REGULAR, 13, MARGIN, y, 0);
-	char c4_str[64];
-	snprintf(c4_str, sizeof(c4_str), "%.0f MHz (400 - 2704 MHz)", f4);
-	zmc_fg(cr);
-	zmc_text(cr, c4_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
-	y += 52;
+	/* one row per cpufreq policy, slowest first as the kernel numbers them */
+	struct cpu_cluster clusters[8];
+	int n = cpu_clusters(clusters, 8);
+	for (int i = 0; i < n; i++) {
+		char path[96], cur[32], label[64], value[64];
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpufreq/policy%d/scaling_cur_freq",
+			 clusters[i].policy);
+		read_sys_file(path, cur, sizeof(cur));
+		if (n == 1) snprintf(label, sizeof(label), "CPU (%s)", clusters[i].cores);
+		else snprintf(label, sizeof(label), "Cluster %d (%s)", i + 1, clusters[i].cores);
+		snprintf(value, sizeof(value), "%ld MHz (%ld - %ld MHz)", atol(cur) / 1000,
+			 clusters[i].min_khz / 1000, clusters[i].max_khz / 1000);
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		zmc_text(cr, label, FONT_REGULAR, 13, MARGIN, y, 0);
+		zmc_fg(cr);
+		zmc_text(cr, cur[0] ? value : "no frequency scaling", FONT_REGULAR, 16, MARGIN, y + 20, 0);
+		y += 52;
+	}
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "CPU Governor (tap to switch)", FONT_REGULAR, 13, MARGIN, y, 0);
@@ -2882,7 +2954,7 @@ static double draw_vm(cairo_t *cr) {
 	double used_ram = total_ram - free_ram;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "Physical Memory (LPDDR4X)", FONT_REGULAR, 13, MARGIN, y, 0);
+	zmc_text(cr, "Physical Memory", FONT_REGULAR, 13, MARGIN, y, 0);
 	char ram_str[64];
 	snprintf(ram_str, sizeof(ram_str), "%.2f GB used of %.2f GB", used_ram, total_ram);
 	zmc_fg(cr);
@@ -2900,7 +2972,7 @@ static double draw_vm(cairo_t *cr) {
 		double total_disk = (double)fs.f_blocks * fs.f_frsize / 1e9;
 		double free_disk = (double)fs.f_bavail * fs.f_frsize / 1e9;
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-		zmc_text(cr, "UFS 2.1 Storage", FONT_REGULAR, 13, MARGIN, y, 0);
+		zmc_text(cr, "Storage", FONT_REGULAR, 13, MARGIN, y, 0);
 		char disk_str[64];
 		snprintf(disk_str, sizeof(disk_str), "%.1f GB free of %.1f GB", free_disk, total_disk);
 		zmc_fg(cr);
@@ -2914,20 +2986,27 @@ static double draw_vm(cairo_t *cr) {
 static double draw_gpu(cairo_t *cr) {
 	double y = zmc_header(cr, "graphics");
 
-	char cur_f[32];
+	char cur_f[32], min_f[32], max_f[32];
 	read_sys_file(hw_file(hw_gpu(), "cur_freq"), cur_f, sizeof(cur_f));
-	double mhz = cur_f[0] ? atoi(cur_f) / 1000000.0 : 260.0;
+	read_sys_file(hw_file(hw_gpu(), "min_freq"), min_f, sizeof(min_f));
+	read_sys_file(hw_file(hw_gpu(), "max_freq"), max_f, sizeof(max_f));
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "GPU Engine", FONT_REGULAR, 13, MARGIN, y, 0);
+	zmc_text(cr, "GPU", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "ARM Mali-G72 MP18 (Bifrost)", FONT_SEMILIGHT, 21, MARGIN, y + 18, 0);
+	zmc_text(cr, gpu_name(), FONT_SEMILIGHT, 21, MARGIN, y + 18, 0);
 	y += 56;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Clock frequency", FONT_REGULAR, 13, MARGIN, y, 0);
 	char f_str[64];
-	snprintf(f_str, sizeof(f_str), "%.0f MHz (260, 455, 572 MHz)", mhz);
+	if (!cur_f[0])
+		snprintf(f_str, sizeof(f_str), "not reported");
+	else if (min_f[0] && max_f[0])
+		snprintf(f_str, sizeof(f_str), "%ld MHz (%ld - %ld MHz)", atol(cur_f) / 1000000,
+			 atol(min_f) / 1000000, atol(max_f) / 1000000);
+	else
+		snprintf(f_str, sizeof(f_str), "%ld MHz", atol(cur_f) / 1000000);
 	zmc_fg(cr);
 	zmc_text(cr, f_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 	y += 52;

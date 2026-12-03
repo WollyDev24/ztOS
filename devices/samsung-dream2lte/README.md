@@ -126,7 +126,6 @@ after that, `ssh` to 172.16.42.1 over USB.
 | Sensors (Sensors1) | behind Samsung's sensor hub MCU; no mainline driver |
 | Mesa on the G71 | panfrost's `fwidth()` is wrong on the G71 (dream2lte-mainline `tools/mesa-g71`); ztMETRO may draw antialiased edges wrongly until that fix is packaged |
 | Flashing | manual only; no `scripts/flash*` for the S8+ |
-| Settings > system | the processor and graphics lines show the S9's chip (Exynos 9810, Mali-G72): ztMETRO has them written in |
 | Audio formats | the card offers S32 but it screeches (amp BCLK ratio, untested path); PipeWire is pinned to S16LE. Fix the driver or drop S32 from it |
 
 ## Credits

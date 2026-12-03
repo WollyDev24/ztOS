@@ -70,6 +70,7 @@ class Device(Backend):
         capabilities = sorted(set(device.get('capabilities', [])) | found)
         return {
             'Codename': device.get('codename', 'generic'), 'Name': device.get('name', 'Linux phone'),
+            'Soc': device.get('soc', ''), 'Gpu': device.get('gpu', ''),
             'FormFactor': device.get('form_factor', 'phone'), 'Scale': float(device.get('scale', 1.0)),
             'GsiVersion': manifests.gsi().get('version', 'unknown'), 'Capabilities': capabilities,
             'Interfaces': {name: int(self.manifest['ial'][name].get('version', 1)) for name in self.served},

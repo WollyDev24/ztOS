@@ -5,6 +5,8 @@
 [device]
 codename = "fujitsu-arrows-tab"
 name = "Fujitsu ARROWS Tab"
+soc = "Intel Core (Skylake-U)"
+gpu = "Intel HD Graphics"
 form_factor = "tablet"
 arch = "x86_64"
 scale = 1.5

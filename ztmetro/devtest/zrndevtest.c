@@ -310,7 +310,7 @@ static bool check_part(size_t index) {
 static double draw_hardware(cairo_t *cr) {
 	static const struct { const char *what, *missing; } parts[] = {
 		{ "Display (DECON, DSI)", "no panel" },
-		{ "GPU (Mali-G72, Panfrost)", "no GPU" },
+		{ "GPU (Panfrost)", "no GPU" },
 		{ "Touch (s6sy761)", "no touch" },
 		{ "Wi-Fi (brcmfmac)", "no Wi-Fi interface" },
 		{ "Battery gauge (MAX77705)", "no gauge" },

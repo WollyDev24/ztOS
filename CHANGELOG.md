@@ -32,6 +32,10 @@ Phone details are for the Galaxy S9 (starlte) unless an entry says otherwise.
 - `ztos guide` and `ztos install --target dream2lte` print the S8+'s
   flashing steps; the installer never writes to a phone.
 - The READMEs describe the S8+ only.
+- Settings names the processor and GPU from the device manifest (`[device]
+  soc`, `gpu`, served by ztOSIAL as `Device1.Soc` and `Device1.Gpu`) instead
+  of the S9's Exynos 9810 and Mali-G72, and lists the CPU clusters and the
+  GPU's clock range as the kernel reports them. RAM is the real total.
 
 ## [0.2.3-BETA-1.3-dream2lte-1] - 2026-12-03
 

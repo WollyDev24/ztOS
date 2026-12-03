@@ -7,6 +7,9 @@
     <property name="Version" type="u" access="read"/>
     <property name="Codename" type="s" access="read"/>
     <property name="Name" type="s" access="read"/>
+    <!-- the processor and the GPU, as people call them (manifest [device] soc, gpu); "" when not given -->
+    <property name="Soc" type="s" access="read"/>
+    <property name="Gpu" type="s" access="read"/>
     <property name="FormFactor" type="s" access="read"/>
     <property name="Scale" type="d" access="read"/>
     <property name="GsiVersion" type="s" access="read"/>

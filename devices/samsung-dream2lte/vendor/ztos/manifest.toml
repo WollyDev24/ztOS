@@ -11,6 +11,8 @@
 [device]
 codename = "samsung-dream2lte"
 name = "Samsung Galaxy S8+"
+soc = "Samsung Exynos 8895"
+gpu = "ARM Mali-G71 MP20"
 form_factor = "phone"
 # 1440x2960 at 529 ppi, the same panel class as the S9's
 scale = 2.5

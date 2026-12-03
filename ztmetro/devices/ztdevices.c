@@ -630,7 +630,7 @@ static const struct device {
 } devices[] = {
 	{ "Display", { "/sys/class/drm/card0-DSI-1", "/sys/class/drm/card1-DSI-1", "/sys/class/graphics/fb0" }, "no panel driver" },
 	{ "Display brightness", { "/sys/class/backlight/s9p-panel/brightness" }, "no backlight device: dimmed in software" },
-	{ "Graphics (Mali-G72)", { "/sys/class/devfreq/17500000.gpu", "/sys/bus/platform/drivers/panfrost" }, "no GPU driver" },
+	{ "Graphics", { "/sys/class/devfreq/17500000.gpu", "/sys/class/devfreq/13900000.gpu", "/sys/bus/platform/drivers/panfrost" }, "no GPU driver" },
 	{ "Touch screen", { "/sys/bus/i2c/drivers/s6sy761" }, "no touch driver" },
 	{ "Wi-Fi", { "/sys/class/net/wlp1s0", "/sys/class/net/wlan0" }, "no Wi-Fi interface", "NetworkManager.service", 1 },
 	{ "Bluetooth", { "/sys/class/bluetooth/hci0" }, "no controller", "zrn-bluetooth.service", 2 },

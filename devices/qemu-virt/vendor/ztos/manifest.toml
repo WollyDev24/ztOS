@@ -5,6 +5,8 @@
 [device]
 codename = "qemu-virt"
 name = "QEMU virtual phone"
+soc = "QEMU virt (emulated)"
+gpu = "virtio-gpu"
 form_factor = "phone"
 scale = 1.0
 

@@ -158,7 +158,7 @@ notes say what. **Not started**: nothing yet.
 | Shell | ztMETRO: Start, tiles, app list, search, lock screen | Works | Windows Phone 8.1's look and motion |
 | Shell | App switcher, action centre, notifications | Works | |
 | Shell | Haptics | Works | |
-| Apps | Settings, ZrnDevTest, the app list | Works | Settings > system still shows the S9's chip names (they are written into ztsettings) |
+| Apps | Settings, ZrnDevTest, the app list | Works | The processor and graphics pages name the chips from the device manifest (ztOSIAL Device1.Soc, .Gpu) |
 | System | Installer (`installer/ztos`) | Partial | Builds the S8+'s system; flashing is by hand. QEMU builds, installs and boots |
 | SDK | ztOS SDK (apps in Python and Qt) | Works | |
 | Emulator | ztOS in QEMU | Partial | Boots and runs; slow, because the phone is fully emulated |
