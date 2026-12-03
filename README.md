@@ -1,6 +1,6 @@
 # ztOS
 
-**BETA-1.3** — the ztOS GSI (0.2.3) with ztOSIAL, and the Galaxy S9 (SM-G960N / starlte) device layer.
+**BETA-1.3** — the ztOS GSI (0.2.3) with ztOSIAL, the Galaxy S9 (SM-G960N / starlte) device layer and, in this fork, the Galaxy S8+ (SM-G955F / dream2lte).
 What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 
 > **This fork adds the Samsung Galaxy S8+ (SM-G955F / dream2lte)**: the
@@ -17,6 +17,7 @@ ztOS is a phone operating system: the **ztMETRO** shell (Windows Phone 8.1's
 look and motion) on Arch Linux ARM and mainline Linux, with its own apps, an
 updater and an SDK for apps in Python and Qt. The ztMETRO Shell and its components are written in C, and accelerated with OpenGL. Currently its ported for a Samsung Galaxy
 S9 (starlte), and I am hoping to expand supports for more devices in the future :).
+This fork also runs it on the Galaxy S8+ (dream2lte).
 
 > This ROM is in Beta, The installer is not tested on real hardware, open a issue in this github repo if you have any issues with it
 
@@ -57,6 +58,19 @@ From a Galaxy S9 running ztOS (taken from the live display with `scripts/phone-g
 <td align="center"><img src="docs/screenshots/networking.png" width="230"><br><b>Cellular + SIM</b></td>
 <td align="center"><img src="docs/screenshots/sensors.png" width="230"><br><b>Sensors</b> (ZrnDevTest)</td>
 <td align="center"><img src="docs/screenshots/about.png" width="230"><br><b>About</b></td>
+</tr>
+</table>
+
+From the Galaxy S8+ (SM-G955F) running this fork, taken on the phone with
+`scripts/s8p-grab.sh`:
+
+<table>
+<tr>
+<td align="center"><img src="docs/screenshots/dream2lte/start.png" width="180"><br><b>Start</b></td>
+<td align="center"><img src="docs/screenshots/dream2lte/app-list.png" width="180"><br><b>App list</b></td>
+<td align="center"><img src="docs/screenshots/dream2lte/about.png" width="180"><br><b>About</b></td>
+<td align="center"><img src="docs/screenshots/dream2lte/bluetooth.png" width="180"><br><b>Bluetooth</b></td>
+<td align="center"><img src="docs/screenshots/dream2lte/action-center.png" width="180"><br><b>Action center</b></td>
 </tr>
 </table>
 

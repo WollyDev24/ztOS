@@ -9,6 +9,19 @@ BOOT and EFS before trying it.
 Only the Exynos SM-G955F (and probably G955FD/N, untested). The US SM-G955U is
 a Snapdragon 835 phone and cannot use any of this.
 
+<table>
+<tr>
+<td align="center"><img src="../../docs/screenshots/dream2lte/start.png" width="180"><br><b>Start</b></td>
+<td align="center"><img src="../../docs/screenshots/dream2lte/app-list.png" width="180"><br><b>App list</b></td>
+<td align="center"><img src="../../docs/screenshots/dream2lte/about.png" width="180"><br><b>About</b></td>
+<td align="center"><img src="../../docs/screenshots/dream2lte/bluetooth.png" width="180"><br><b>Bluetooth</b></td>
+<td align="center"><img src="../../docs/screenshots/dream2lte/action-center.png" width="180"><br><b>Action center</b></td>
+</tr>
+</table>
+
+Screenshots: `scripts/s8p-grab.sh shot.png` over the USB link (ffmpeg's
+kmsgrab on the phone, so it is exactly what the display shows).
+
 ## Where the hardware support comes from
 
 The kernel is **mainline Linux at the base of
@@ -113,6 +126,7 @@ after that, `ssh` to 172.16.42.1 over USB.
 | Sensors (Sensors1) | behind Samsung's sensor hub MCU; no mainline driver |
 | Mesa on the G71 | panfrost's `fwidth()` is wrong on the G71 (dream2lte-mainline `tools/mesa-g71`); ztMETRO may draw antialiased edges wrongly until that fix is packaged |
 | Flashing | manual only; no `scripts/flash*` for the S8+ |
+| Settings > system | the processor and graphics lines show the S9's chip (Exynos 9810, Mali-G72): ztMETRO has them written in |
 | Audio formats | the card offers S32 but it screeches (amp BCLK ratio, untested path); PipeWire is pinned to S16LE. Fix the driver or drop S32 from it |
 
 ## Credits
