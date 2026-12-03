@@ -14,6 +14,25 @@ Each release lists its changes under:
 
 Phone details are for the Galaxy S9 (starlte) unless an entry says otherwise.
 
+## Unreleased (dream2lte fork)
+
+### Removed
+
+- The Galaxy S9 (starlte) port: `devices/samsung-starlte`, its hardware
+  folders (`audio`, `bluetooth`, `camera`, `fingerprint`, `firmware`,
+  `haptics`, `leds`, `media`, `modem`, `power`, `kernel`, `score`,
+  `sensors`), its prebuilt boot image and modules, the zboot `initramfs`,
+  the `third_party/s9plus` submodule, the uniLoader splash (stage 2), its
+  flashing and bring-up scripts and its screenshots. Upstream keeps them.
+- The installer's `starlte` target, its download, flashing and rescue-reboot
+  paths, and the S9 build in the release workflow.
+
+### Changed
+
+- `ztos guide` and `ztos install --target dream2lte` print the S8+'s
+  flashing steps; the installer never writes to a phone.
+- The READMEs describe the S8+ only.
+
 ## [0.2.3-BETA-1.3-dream2lte-1] - 2026-12-03
 
 The first release of this fork, with the Samsung Galaxy S8+ (SM-G955F,

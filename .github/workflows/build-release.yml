@@ -67,11 +67,6 @@ jobs:
           sudo systemctl restart systemd-binfmt.service || true
           cat /proc/sys/fs/binfmt_misc/qemu-aarch64 || true
 
-      - name: Build ztOS for Samsung Galaxy S9 (starlte)
-        run: |
-          echo "=== Building S9 (starlte) rootfs ==="
-          sudo python3 installer/ztos build --target starlte --user zerone --password toor --hostname ztos --timezone UTC
-
       - name: Build ztOS for QEMU Emulator (qemu)
         run: |
           echo "=== Building QEMU disk image ==="
@@ -80,16 +75,6 @@ jobs:
       - name: Package and compress release assets
         run: |
           mkdir -p release-assets
-
-          echo "=== Packaging S9 (starlte) ==="
-          if [ -f prebuilts/boot/ztos-starlte-boot.img ]; then
-            cp prebuilts/boot/ztos-starlte-boot.img release-assets/ztos-starlte-boot.img
-          elif [ -f out/ztos-boot.img ]; then
-            cp out/ztos-boot.img release-assets/ztos-starlte-boot.img
-          fi
-          sudo zstd -T0 -15 build/ztos/starlte/root.img -o release-assets/ztos-starlte-root.img.zst
-          sudo xz -T0 -9 -k build/ztos/starlte/root.img
-          sudo mv build/ztos/starlte/root.img.xz release-assets/ztos-starlte-root.img.xz
 
           echo "=== Packaging QEMU Emulator ==="
           sudo zstd -T0 -15 build/ztos/qemu/ztos-qemu.img -o release-assets/ztos-qemu.img.zst
@@ -142,11 +127,7 @@ jobs:
             
             ### Included Packages & Separate Target Images:
             
-            #### 1. Samsung Galaxy S9 (starlte)
-            * **`ztos-starlte-boot.img`**: Mainline 7.1 Linux kernel boot image for `BOOT` partition.
-            * **`ztos-starlte-root.img.zst` / `.xz`**: Full 10 GB Arch Linux ARM rootfs with ztMETRO shell, drivers and native apps.
-            
-            #### 2. QEMU PC Emulator (ARM64 virt)
+            #### QEMU PC Emulator (ARM64 virt)
             * **`ztos-qemu.img.zst` / `.xz`**: Preconfigured GPT disk image with EFI bootloader, ready to boot via `installer/ztos emulator`.
             
             #### Checksums:
@@ -154,8 +135,7 @@ jobs:
             
             ---
             
-            ### Quick Installation:
-            Run `installer/ztos install` and choose **1. Auto Download Prebuilt image and install**.
+            The Galaxy S8+ (dream2lte) is built and flashed by hand: see `devices/samsung-dream2lte/README.md`.
           files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

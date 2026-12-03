@@ -5,14 +5,14 @@ repository's `VERSION` file.
 
 ztOS is a phone operating system: the ztMETRO shell on Arch Linux ARM, with
 its own apps, an updater and the ztOS SDK. `ztos` builds it and installs it,
-either into an emulator on your computer or onto a Samsung Galaxy S9.
+either into an emulator on your computer or builds the Galaxy S8+'s system for flashing by hand.
 
 ```
 installer/ztos                      the guided installer (asks for mode, target, and user)
 installer/ztos install --mode build-install  build locally and install immediately
 installer/ztos install --mode build-store    build locally and store image for later
 installer/ztos emulator             start the emulator again later
-installer/ztos guide                how installing on the phone goes, step by step
+installer/ztos guide                how ztOS goes onto the Galaxy S8+, step by step
 installer/ztos doctor               is this computer ready?
 installer/ztos build --target gsi   the generic system image alone (for ztConflo)
 ```
@@ -70,48 +70,28 @@ starts a window shaped like a phone (540×1110).
 The emulator has no modem, sensors or battery, so the phone-only parts of
 ztOS stay off there.
 
-## Installing on a Galaxy S9 (SM-G960, "starlte")
+## Putting it on a Galaxy S8+ (SM-G955F, "dream2lte")
 
-> **Read the [known quirks](../README.md#known-quirks) first** (the modem and sensor hub sometimes need a pass through TWRP).
->
 > **This erases the phone.** Android and everything in the phone's user data
-> are replaced. The phone's identity (IMEI and modem calibration, in the EFS
-> partitions) is never touched.
+> are replaced. Never write the EFS partition: it holds the IMEI.
+
+The installer builds the S8+'s system; the phone is flashed by hand from
+TWRP, as [devices/samsung-dream2lte/README.md](../devices/samsung-dream2lte/README.md)
+says.
 
 ```
-installer/ztos guide                 read this first
-installer/ztos install --target starlte
+devices/samsung-dream2lte/kernel/build-boot.sh --dev-recovery   the kernel and boot image
+installer/ztos build --target dream2lte                         the system (build/ztos/dream2lte/root.img)
+installer/ztos guide                                            the steps, short
 ```
 
-1. **Unlock the bootloader and put TWRP in RECOVERY.** In Android: Settings >
-   Developer options > OEM unlocking. Then, from download mode (Volume Down
-   + Bixby + Power), flash TWRP for starlte with Odin or Heimdall.
-2. **Back up what you want to keep.**
-3. **Start TWRP:** power off, then hold Volume Up + Bixby + Power. Plug the
-   phone into the computer (`adb devices` shows it as `recovery`).
-4. **Run the installer.** It builds ztOS's boot image and system, then:
-   - builds the Galaxy S9 boot image with WLAN enabled; the build applies the
-     Exynos9810 PCIe and pinctrl resume fixes automatically
-   - asks before writing the boot image to BOOT, and reads it back to check it
-   - asks you to **type `ERASE`** before writing the system to USERDATA, in
-     256 MiB pieces that are each checked (if the cable comes out, run it
-     again and it carries on)
-   - offers to restart the phone
-5. **The first start takes about a minute** while ztOS grows to fill the
-   storage. Then the Welcome app shows how ztOS is used.
+`ztos install --target dream2lte` prints the same steps and stops: the
+installer never writes to a phone.
 
-The phone image arms `zboot-firstboot.service` on every build, including
-reused build trees. It expands the ext4 filesystem to fill the existing
-USERDATA partition. Failed initialization keeps its marker so the next boot
-retries. Check the result with `df -h /`.
-
-If the phone ever fails to start, it falls back to TWRP by itself. Run the
-installer again from step 3.
-
-The Wi-Fi resume support is part of the phone kernel/device tree, not a
-separate package. A fresh install that rebuilds the boot image includes it.
-Choosing to reuse a previously built `out/ztos-boot.img` reuses that image as
-is; rebuild it from the current source to include later kernel fixes.
+The image arms `zboot-firstboot.service` on every build, including reused
+build trees. It expands the ext4 filesystem to fill USERDATA; check the
+result with `df -h /`. The first start also copies the phone's own firmware
+(`ztos-d2l-firmware`) and reboots once.
 
 ## What you get
 
@@ -129,8 +109,9 @@ is; rebuild it from the current source to include later kernel fixes.
 ztOS is a generic system image (GSI) plus a device layer per phone, meeting
 at ztOSIAL (`design/ztOSIAL.md`). Every build is the GSI's part first, then
 the target's layer from `devices/<dir>/` (`layer.sh`, `vendor/ztos/manifest.toml`,
-`overlay/`, `packages.txt`): `starlte` takes `devices/samsung-starlte`, `qemu`
-takes `devices/qemu-virt`.
+`overlay/`, `packages.txt`): `dream2lte` takes `devices/samsung-dream2lte`,
+`qemu` takes `devices/qemu-virt`, `fujitsu-tablet` takes
+`devices/fujitsu-arrows-tab`.
 
 ```
 installer/ztos build --target gsi   build/ztos/gsi/ztos-gsi-<version>-aarch64.tar.zst (+ .sha256)
@@ -156,4 +137,4 @@ with `ZTOS_DEVICE=<path>`.
 5. Creates your account, turns on ztOS's services, and writes:
    - for the emulator, a GPT disk with systemd-boot and the generic kernel
    - for the phone, the system image for USERDATA (the boot image comes from
-     `scripts/build-boot.sh`)
+     `devices/samsung-dream2lte/kernel/build-boot.sh`)

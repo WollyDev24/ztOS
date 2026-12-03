@@ -81,8 +81,8 @@ fetches mainline (shallow) into `build/dream2lte/linux`.
 `--dev-recovery` makes every reset or panic of the new kernel land in TWRP
 instead of boot-looping: use it until the phone boots ztOS reliably.
 
-`ztos install --target dream2lte` refuses on purpose: the installer's phone
-path is the S9's and writes the S9's partitions.
+`ztos install --target dream2lte` prints the flashing steps and stops: the
+installer never writes to a phone. `ztos guide` prints them too.
 
 ## Installing by hand (untested)
 

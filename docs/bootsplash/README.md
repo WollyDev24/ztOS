@@ -21,7 +21,6 @@ INIT
 
 | Stage | Covers | Who draws | Where |
 |---|---|---|---|
-| 2 | uniLoader until systemd (0 to about 2.6 s): the logo, no tree | uniLoader, then initramfs/init | a new boot image: [STAGE2.md](STAGE2.md) |
 | 1 | systemd's first batch (about 3.0 s) until the shell becomes DRM master (about 12 s): logo and tree | `ztos-splash --boot` on `/dev/fb0` | `ztmetro/splash/`, `ztos-splash.service` |
 | 1.5 | the shell's own splash (about 12 to 27 s): logo and the same tree | the shell, from `/run/ztos-splash/tree` | ztmetro (another agent); the file comes from `ztos-splash` |
 
@@ -310,12 +309,10 @@ done: the shell's splash is over …
 ## Turn it off
 
 - `sudo systemctl mask ztos-splash.service`
-- or `sudo touch /etc/ztos/nosplash`, which also turns off stage 2's
-  initramfs logo; stage 2 then shows the text console from the root mount on
+- or `sudo touch /etc/ztos/nosplash`
 
 Text in a running session: `echo 1 | sudo tee /sys/class/vtconsole/vtcon1/bind`
-under stage 1. Under stage 2 use `zboot-fb console`, or `ztos-splash --restore`
-while the state file exists.
+under stage 1, or `ztos-splash --restore` while the state file exists.
 
 ## Options
 

@@ -27,8 +27,9 @@ backend, which is enough on a phone with full mainline support. Then:
 3. Where parameters are not enough, write a backend: a Python file in the
    device layer, `backend = "vendor"` and `module = "/vendor/ztos/ial/<file>.py"`,
    with a class named after the interface without its version (`Display` for
-   `Display1`), usually a subclass of the generic one. The Galaxy S9's
-   (`devices/samsung-starlte/vendor/ztos/ial/starlte.py`) is the example.
+   `Display1`), usually a subclass of the generic one. No device ships
+   one yet: the Galaxy S8+ (`devices/samsung-dream2lte`) runs on the generic
+   backends alone.
 4. A backend in another language is a service: it owns
    `org.ztos.ial.<Area>` itself and implements the spec;
    `backend = "service"`, `service = "<unit>"`.

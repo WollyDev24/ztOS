@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Where ztOS goes: the QEMU emulator, or a Galaxy S9 (starlte)."""
+"""Where ztOS goes: the QEMU emulator, a PC, or (by hand) a Galaxy S8+ (dream2lte)."""
 from __future__ import annotations
 
 import os
@@ -11,47 +11,6 @@ import time
 from pathlib import Path
 
 from .build import EDK2, ROOT, WORK, Fail, say
-
-
-MANUAL_REBOOT = """To reboot the phone:
-  - hold Power and Volume+, Volume- keys to reboot."""
-
-
-def ping_phone() -> bool:
-    r = subprocess.run(["ping", "-c", "1", "-W", "1", "172.16.42.1"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode == 0
-
-
-def reboot_from_rescue() -> None:
-    """Restart a phone that is sitting in the ztOS Rescue shell (telnet on USB),
-    into ztOS. Never raises: the rescue shell may already be gone, and the
-    buttons always work."""
-    if not ping_phone():
-        say("no phone answers on USB (172.16.42.1)")
-        say("is it in ztOS Rescue? (It gets there on its own if a start fails twice.)")
-        print(MANUAL_REBOOT)
-        return
-    try:    # Rescue answers telnet on port 23; running ztOS does not
-        socket.create_connection(("172.16.42.1", 23), timeout=5).close()
-    except OSError:
-        say("the phone answers, but it is not in ztOS Rescue (no rescue shell)")
-        say("if it is running ztOS already, there is nothing to do; otherwise:")
-        print(MANUAL_REBOOT)
-        return
-    say("rebooting the phone from ztOS Rescue...")
-    try:
-        subprocess.run([sys.executable, str(ROOT / "scripts" / "psh.py"), "reboot"],
-                       check=False, timeout=60)
-    except Exception as e:            # the rescue shell went away mid-command: fine
-        say(f"(the rescue shell did not answer: {e})")
-    for _ in range(60):
-        if not ping_phone():
-            say("the phone has left the rescue shell: it is starting ztOS "
-                "(the first start takes a minute)")
-            return
-        time.sleep(1)
-    print(MANUAL_REBOOT)
 
 
 # --- QEMU ----------------------------------------------------------------------
@@ -129,99 +88,30 @@ def screenshot(path: Path) -> bool:
     return path.exists() or ppm.exists()
 
 
-# --- the Galaxy S9 ---------------------------------------------------------------
+# --- the Galaxy S8+ -------------------------------------------------------------
 
 PHONE_GUIDE = """
-Installing ztOS on a Samsung Galaxy S9 (SM-G960N/F, "starlte")
-==============================================================
+Installing ztOS on a Samsung Galaxy S8+ (SM-G955F, "dream2lte")
+===============================================================
 
-ztOS replaces Android on the phone's internal storage. Everything on the
-phone's user data partition is ERASED. The phone's identity (IMEI, modem
-calibration: the EFS partitions) is never touched.
+The installer builds the S8+'s system; writing it to the phone is done by
+hand, from TWRP, because a wrong partition here costs the phone its identity.
+Everything on the phone's user data partition is ERASED. Never write EFS.
 
-You need
-  - TWRP for starlte in the phone's RECOVERY partition (unlock the bootloader:
-    Settings > Developer options > OEM unlocking, then flash TWRP with Odin or
-    Heimdall from download mode: Volume Down + Bixby + Power).
-  - adb on this computer (android-tools) and a USB cable.
-  - The phone charged above 50 %.
+  1. Build the kernel and boot image (see devices/samsung-dream2lte/README.md):
+       devices/samsung-dream2lte/kernel/build-boot.sh --dev-recovery
+  2. Build the system:
+       installer/ztos build --target dream2lte
+  3. Start TWRP (Volume Up + Bixby + Power), plug the phone in, and back up
+     BOOT, RECOVERY and EFS to this computer.
+  4. Write build/ztos/dream2lte/root.img to USERDATA and
+     out/ztos-dream2lte-boot.img to BOOT, checking each with sha256sum.
+  5. Reboot to system. The first start copies the firmware and reboots once;
+     then ssh to 172.16.42.1 over USB.
 
-Steps (the installer does 3 to 6 for you, and asks before each)
-  1. Back up anything on the phone you want to keep. It will be gone.
-  2. Start TWRP: power the phone off, then hold Volume Up + Bixby + Power
-     until the TWRP screen. Plug it into this computer.
-  3. ztOS's boot image is built (kernel 7.1 with the S9's drivers, ztOS's
-     start-up program, made fail-safe: a crash falls back to TWRP).
-  4. The ztOS system is built for the phone.
-  5. The boot image is written to BOOT, and read back to check it.
-  6. The system is written to USERDATA in 256 MiB pieces, each checked; a cut
-     cable just means running it again: it carries on.
-  7. Reboot: hold Power and Volume+, Volume- keys to reboot. The first start takes a minute:
-     the system grows to fill the storage, then the Welcome app shows how ztOS is used.
-
-If anything goes wrong, the phone comes back to TWRP by itself; run the
-installer again from step 2.
+The exact commands are in devices/samsung-dream2lte/README.md
+("Installing by hand").
 """
-
-
-def adb_state() -> str:
-    if shutil.which("adb") is None:
-        return "no adb"
-    out = subprocess.run(["adb", "devices"], capture_output=True, text=True).stdout
-    for line in out.splitlines()[1:]:
-        if "\t" in line:
-            return line.split("\t", 1)[1].strip()
-    return "none"
-
-
-def install_phone(root_image: Path, ask) -> None:
-    """Steps 3 to 7 of PHONE_GUIDE. `ask(question) -> bool` asks the person at
-    the computer; nothing is written to the phone without a yes, and the
-    erasing step wants the word typed out."""
-    state = adb_state()
-    if state != "recovery":
-        raise Fail(f"the phone is not in TWRP over adb (adb says: {state}). Start TWRP (Volume Up + Bixby + "
-                   "Power) and plug it in, then run this again.")
-    boot = ROOT / "out" / "ztos-boot.img"
-    # building the boot image needs the kernel toolchain under build/ and TWRP's
-    # image in stock/, which a fresh clone has neither of: then the prebuilt one
-    can_build = (ROOT / "stock" / "RECOVERY.img").exists() and (ROOT / "build" / "toolchain").is_dir()
-    if not can_build:
-        if not boot.exists():
-            say("using the prebuilt boot image (prebuilts/boot/ztos-starlte-boot.img)")
-            boot.parent.mkdir(exist_ok=True)
-            shutil.copy(ROOT / "prebuilts" / "boot" / "ztos-starlte-boot.img", boot)
-    elif not boot.exists() or ask("Build ztOS's boot image again? (no: use the one already built)"):
-        say("building the boot image (kernel, drivers, start-up program)")
-        subprocess.run([str(ROOT / "scripts" / "build-boot.sh"), "ztos-boot", "--fallback", "recovery",
-                        "--power", "--touch", "--cpufreq", "--gpu", "--decon", "--wlan"], check=True)
-    if not ask("Write ztOS's boot image to the phone's BOOT partition now?"):
-        raise Fail("stopped before writing anything")
-    subprocess.run([str(ROOT / "scripts" / "flash.sh"), "BOOT", str(boot)], check=True)
-    print("\nNext: the system goes into USERDATA. EVERYTHING ON THE PHONE'S USER DATA IS ERASED.")
-    if input("Type ERASE to go on: ").strip() != "ERASE":
-        raise Fail("stopped: the boot image is written, the user data is untouched (Android will not start "
-                   "until ztOS is installed or the stock BOOT image is written back)")
-    say("clearing old/partial filesystem header from USERDATA...")
-    subprocess.run(["adb", "shell", "dd if=/dev/zero of=/dev/block/sda25 bs=1M count=20 conv=fsync"], check=True)
-    say("rebooting phone into ztOS rescue shell...")
-    subprocess.run(["adb", "reboot"], check=True)
-    say("waiting for the phone to start its rescue shell on USB (172.16.42.1)...")
-    for _ in range(60):
-        time.sleep(1)
-        r = subprocess.run(["ping", "-c", "1", "-W", "1", "172.16.42.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if r.returncode == 0:
-            break
-    time.sleep(2)
-    subprocess.run([str(ROOT / "scripts" / "flash-root.sh"), str(root_image)], check=True)
-    try:
-        subprocess.run([sys.executable, str(ROOT / "scripts" / "psh.py"), "-t", "5", "reboot"],
-                       capture_output=True, timeout=5)
-    except Exception:
-        pass
-    say("")
-    say("Hold Power and Volume+, Volume- keys to reboot.")
-    say("done: ztOS starts on the phone (the first start takes a minute)")
 
 
 # --- a PC: a btrfs subvolume next to the system already there ---------------------

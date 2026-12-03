@@ -12,7 +12,7 @@ resize2fs "$dev" "$blocks"
 pacman-key --init
 pacman-key --populate archlinuxarm
 # The phone's user: the installer names it in /etc/ztos/user.conf; an image
-# made without it (scripts/build-arch-root.sh) gets the user with UID 1000.
+# made without it (an older build) gets the user with UID 1000.
 # Then what cannot read the file (unit drop-ins, greetd, sudoers, polkit).
 # Neither stops the first boot: without a user there is nothing to name.
 . /usr/lib/ztos/user.sh

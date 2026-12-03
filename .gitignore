@@ -14,8 +14,6 @@ third_party/vendor-kernel/
 # Compiler output
 *.o
 *.ko
-!prebuilts/modules/*.ko
-!prebuilts/power/*.ko
 *.mod
 *.mod.c
 .*.cmd

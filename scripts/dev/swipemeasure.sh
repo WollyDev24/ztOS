@@ -27,6 +27,6 @@ sleep 1
 t1=$(tick); w1=$(date +%s%N); echo "swipes to $(date +%T)"
 ms=$(( (t1 - t0) * 1000 / HZ )); wall=$(( (w1 - w0) / 1000000 ))
 echo "12 swipes over $wall ms: $ms ms of CPU = $(( ms * 100 / wall ))% of one core on average"
-echo "boosts:"; journalctl -u zrnperfd --since "@$(( ${since%.*} - 10 ))" --no-pager -q 2>/dev/null | sed -n "s/^.* \([0-9:]*\) starlte.*\(boost [a-z]*\).*/\1 \2/p"
+echo "boosts:"; journalctl -u zrnperfd --since "@$(( ${since%.*} - 10 ))" --no-pager -q 2>/dev/null | sed -n "s/^.* \([0-9:]*\) [^ ]*.*\(boost [a-z]*\).*/\1 \2/p"
 rm -f ~/.config/ztos/profile
 echo MEASURE-DONE

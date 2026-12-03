@@ -1,16 +1,14 @@
 #!/bin/sh
-# Pick which shell greetd starts: zboot-session plasma-mobile|phosh|hyprland|gnome|ztmetro
+# Pick which shell greetd starts: zboot-session plasma-mobile|plasma|hyprland|ztmetro
 set -e
 . /usr/lib/ztos/user.sh
 case "${1:-}" in
 plasma-mobile) CMD=/usr/bin/startplasmamobile ;;
 plasma)        CMD=/usr/bin/startplasma-wayland ;;
-phosh)         CMD=/usr/local/bin/phosh-session-starlte ;;
 hyprland)      CMD=/usr/bin/Hyprland ;;
-gnome)         CMD=/usr/local/bin/gnome-session-starlte ;;
 ztmetro)       CMD=/usr/local/bin/ztmetro-session ;;
 "")            grep -m1 '^command' /etc/greetd/config.toml; exit 0 ;;
-*) echo "usage: zboot-session plasma-mobile|plasma|phosh|hyprland|gnome|ztmetro" >&2; exit 2 ;;
+*) echo "usage: zboot-session plasma-mobile|plasma|hyprland|ztmetro" >&2; exit 2 ;;
 esac
 # the template too, or ztos-user-dropins puts the old command back
 for f in /etc/greetd/config.toml /usr/lib/ztos/user-templates/etc/greetd/config.toml; do

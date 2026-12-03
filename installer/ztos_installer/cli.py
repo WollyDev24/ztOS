@@ -3,15 +3,14 @@
 
     ztos install                 the guided installer (asks where, and who you are)
     ztos install --target qemu   ztOS in the QEMU emulator, to try it on this computer
-    ztos install --target starlte   ztOS on a Galaxy S9
     ztos emulator                start the emulator with the ztOS installed there
     ztos build --target T        only build the system (for qemu: the disk too)
-    ztos build --target dream2lte   the Galaxy S8+'s root image (build-only, untested)
+    ztos build --target dream2lte   the Galaxy S8+'s root image (flashed by hand: ztos guide)
     ztos build --target gsi      the generic system image alone, for ztConflo (--gsi)
     ztos build --target gsi --arch x86_64   the same for PCs
     ztos install --target fujitsu-tablet    ztOS next to the system on a Fujitsu ARROWS Tab
                                  (x86_64; its own btrfs subvolume and boot entry)
-    ztos guide                   how installing on the phone goes, step by step
+    ztos guide                   how ztOS goes onto the Galaxy S8+, step by step
     ztos doctor                  is this computer ready to build ztOS?
 """
 from __future__ import annotations
@@ -75,14 +74,7 @@ def wizard(args) -> b.Settings:
     if args.target:
         target = args.target
     else:
-        print("Where should ztOS go?")
-        print("  1. the emulator (QEMU) on this computer: try it, nothing else is touched")
-        print("  2. a Samsung Galaxy S9 (starlte): replaces Android, erases the phone's data")
-        target = {"1": "qemu", "2": "starlte"}[prompt("1 or 2", "1", lambda a: None if a in ("1", "2") else "1 or 2")]
-    if target == "starlte":
-        print(t.PHONE_GUIDE)
-        if not ask("Go on?", default=False):
-            sys.exit(0)
+        target = "qemu"
     s = b.Settings(target=target)
     print("\nYour account on ztOS")
     s.user = args.user or prompt("  user name", "ztos", valid_user)
@@ -102,7 +94,7 @@ def wizard(args) -> b.Settings:
                                          lambda a: None if re.fullmatch(r"[a-zA-Z0-9-]{1,63}", a) else "letters, digits and -")
     s.timezone = args.timezone or prompt("  time zone", "UTC", valid_timezone)
     s.fresh = args.fresh
-    where = {"qemu": "the emulator", "starlte": "the Galaxy S9"}.get(target, f"the {target}")
+    where = {"qemu": "the emulator"}.get(target, f"the {target}")
     print(f"\nztOS for {where}, user {s.user}, "
           f"named {s.hostname}, time zone {s.timezone}.")
     if s.machine == "aarch64":
@@ -116,10 +108,9 @@ def wizard(args) -> b.Settings:
 
 def cmd_install(args):
     if getattr(args, "target", None) == "dream2lte":
-        # the S9's install path flashes the S9's partitions: never on an S8+
-        sys.exit("ztos: the Galaxy S8+ (dream2lte) is build-only for now: "
-                 "ztos build --target dream2lte, then flash by hand as "
-                 "devices/samsung-dream2lte/README.md says")
+        # the S8+ is flashed by hand, from TWRP: the installer never writes a phone
+        print(t.PHONE_GUIDE)
+        sys.exit("ztos: build it with: ztos build --target dream2lte")
     mode = getattr(args, "mode", None)
     if not mode and not args.yes:
         print(BANNER)
@@ -127,27 +118,13 @@ def cmd_install(args):
         print("Choose an option:")
         print("  1. Build image in this PC and install")
         print("  2. Build image in this PC and store")
-        print("  3. Reboot the phone from ztOS Rescue (it is stuck in Rescue)")
-        choice = prompt("1, 2 or 3", "1", lambda a: None if a in ("1", "2", "3") else "choose 1, 2 or 3")
-        if choice == "3":
-            t.reboot_from_rescue()
-            return
+        choice = prompt("1 or 2", "1", lambda a: None if a in ("1", "2") else "choose 1 or 2")
         mode = {"1": "build-install", "2": "build-store"}[choice]
     else:
         mode = mode or "build-install"
 
     if mode == "download":
-        if args.target:
-            target = args.target
-        else:
-            print("\nWhere should ztOS go?")
-            print("  1. the emulator (QEMU) on this computer: try it, nothing else is touched")
-            print("  2. a Samsung Galaxy S9 (starlte): replaces Android, erases the phone's data")
-            target = {"1": "qemu", "2": "starlte"}[prompt("1 or 2", "1", lambda a: None if a in ("1", "2") else "1 or 2")]
-        if target == "starlte":
-            print(t.PHONE_GUIDE)
-            if not ask("Go on?", default=False):
-                sys.exit(0)
+        target = args.target or "qemu"
         from . import download
         try:
             image, boot = download.get_prebuilt(target)
@@ -161,14 +138,11 @@ def cmd_install(args):
             print("\nPrebuilt images use default credentials:")
             print("  Username: zerone")
             print("  Password: toor\n")
-            if target == "qemu":
-                print("ztOS is ready in the emulator disk:", image)
-                if args.yes or ask("Start it now?"):
-                    t.run_qemu(headless=args.headless, gl=getattr(args, "gl", False))
-                else:
-                    print("Start it later with: installer/ztos emulator")
+            print("ztOS is ready in the emulator disk:", image)
+            if args.yes or ask("Start it now?"):
+                t.run_qemu(headless=args.headless, gl=getattr(args, "gl", False))
             else:
-                t.install_phone(image, ask)
+                print("Start it later with: installer/ztos emulator")
             return
 
     s = wizard(args)
@@ -188,7 +162,7 @@ def cmd_install(args):
     elif s.target in b.ARCHES:
         t.install_pc(s, image)
     else:
-        t.install_phone(image, ask)
+        print(t.PHONE_GUIDE)
 
 
 def cmd_build(args):
@@ -229,7 +203,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command")
 
     def with_settings(p):
-        p.add_argument("--target", choices=["qemu", "starlte", "dream2lte", "fujitsu-tablet", "gsi"])
+        p.add_argument("--target", choices=["qemu", "dream2lte", "fujitsu-tablet", "gsi"])
         p.add_argument("--arch", choices=["aarch64", "x86_64"], help="the GSI's architecture (a device has its own)")
         p.add_argument("--user")
         p.add_argument("--password", help="(else asked; never stored)")
@@ -255,7 +229,7 @@ def main(argv=None):
     p.add_argument("--out", default=str(b.ROOT / "docs" / "screenshots"))
     p.add_argument("--keep", action="store_true", help="leave the emulator running afterwards")
     p.set_defaults(func=cmd_screenshots)
-    sub.add_parser("guide", help="installing on the phone, step by step").set_defaults(func=cmd_guide)
+    sub.add_parser("guide", help="installing on the Galaxy S8+, step by step").set_defaults(func=cmd_guide)
     sub.add_parser("doctor", help="is this computer ready?").set_defaults(func=cmd_doctor)
 
     args = parser.parse_args(argv)

@@ -78,7 +78,7 @@ def decompress_image(src: Path, dst: Path) -> Path:
 
 
 def get_prebuilt(target: str) -> tuple[Path, Path | None]:
-    """Downloads and prepares prebuilt images for target ('starlte' or 'qemu').
+    """Downloads and prepares the prebuilt image for target ('qemu': the only one released).
     Returns (root_image, boot_image_or_None)."""
     info = fetch_release_info()
     tag = info.get("tag_name", "latest")
@@ -86,35 +86,6 @@ def get_prebuilt(target: str) -> tuple[Path, Path | None]:
 
     assets = {a["name"]: a["browser_download_url"] for a in info.get("assets", [])}
     has_zstd = shutil.which("zstd") is not None
-
-    if target == "starlte":
-        out_dir = WORK / "starlte"
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        # 1. Boot image
-        boot_url = assets.get("ztos-starlte-boot.img") or assets.get("ztos-boot.img")
-        if not boot_url:
-            raise Fail("Release is missing ztos-starlte-boot.img")
-        boot_path = ROOT / "out" / "ztos-boot.img"
-        download_file(boot_url, boot_path)
-
-        # 2. Root image (prefer .zst if zstd available, else .xz)
-        root_zst = assets.get("ztos-starlte-root.img.zst")
-        root_xz = assets.get("ztos-starlte-root.img.xz")
-
-        if root_zst and has_zstd:
-            archive = download_file(root_zst, out_dir / "root.img.zst")
-        elif root_xz:
-            archive = download_file(root_xz, out_dir / "root.img.xz")
-        elif root_zst:
-            archive = download_file(root_zst, out_dir / "root.img.zst")
-        else:
-            raise Fail("Release is missing ztos-starlte-root.img archive")
-
-        root_img = out_dir / "root.img"
-        decompress_image(archive, root_img)
-        archive.unlink(missing_ok=True)
-        return root_img, boot_path
 
     if target == "qemu":
         out_dir = WORK / "qemu"
