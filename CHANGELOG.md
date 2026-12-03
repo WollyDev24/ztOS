@@ -14,6 +14,35 @@ Each release lists its changes under:
 
 Phone details are for the Galaxy S9 (starlte) unless an entry says otherwise.
 
+## [0.2.3-BETA-1.3-dream2lte-1] - 2026-12-03
+
+The first release of this fork, with the Samsung Galaxy S8+ (SM-G955F,
+dream2lte). It also carries everything under "Unreleased" below. S8+ port by
+homecharlygit, on proshiv85-byte's dream2lte-mainline kernel; ztOS by Zerone
+Laboratories.
+
+### Added
+- The Galaxy S8+ device layer (`devices/samsung-dream2lte`) and the installer
+  target `dream2lte` (builds the image; the boot image is flashed by hand).
+- Kernel patch: a driver for the MAX77865 PMIC's vibration motor (PWM1, a
+  force-feedback device) and RGB notification LED (`red/green/blue:status`),
+  served by the generic Haptics1 and Lights1 backends.
+- First boot copies the phone's own firmware (WiFi, Bluetooth, audio DSP,
+  video decoder, the CPU frequency plugin) from its VENDOR, EFS and RECOVERY,
+  read-only; EROFS VENDORs of custom ROMs are read too.
+- The Bluetooth address from EFS, once the controller asks for it.
+
+### Fixed
+- S8+ sound: the ABOX's DMA started before the I2S port that paces it, ran
+  free and the speaker shrieked (kernel patch); PipeWire now plays to the card
+  in S16LE on its period interrupts, where S32 and timer scheduling screeched.
+- ztOSCOR-U on the S8+ no longer loads the S9's modules (`zrn-led`,
+  `zrn-haptic`, `zrn-hotplug`) or starts its sensor hub and modem.
+
+### Not yet on the S8+
+- The modem, calls and SMS (the modem start must give `cbd` a copy of EFS),
+  the sensors, the earpiece and microphones.
+
 ## Unreleased
 
 ### Added

@@ -8,7 +8,7 @@
 # kernel/build-boot.sh into $DEVROOT/build/dream2lte (the boot image is
 # flashed on its own; this layer installs its modules). No Samsung firmware
 # goes into the image: ztos-d2l-firmware copies it from the phone at first
-# boot. UNTESTED on hardware.
+# boot. Tested on an SM-G955F (2026-12-03).
 D=$DEVSRC
 K=$DEVROOT/build/dream2lte
 

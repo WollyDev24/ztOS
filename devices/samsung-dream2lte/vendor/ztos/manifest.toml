@@ -6,7 +6,7 @@
 # (https://github.com/proshiv85-byte/dream2lte-mainline), which expose
 # standard Linux nodes for most of this phone, so the generic backends do the
 # work. Paths below come from that kernel's drivers and device tree.
-# UNTESTED on hardware with ztOS.
+# Tested on an SM-G955F with ztOS (2026-12-03).
 
 [device]
 codename = "samsung-dream2lte"

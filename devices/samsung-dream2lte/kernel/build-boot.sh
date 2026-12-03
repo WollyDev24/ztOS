@@ -23,7 +23,7 @@
 #
 # Output: build/dream2lte/{modules,kfw} for the device layer (layer.sh), and
 # out/ztos-dream2lte-boot.img (+ .sha256). Nothing is flashed.
-# UNTESTED on hardware with ztOS.
+# Tested on an SM-G955F with ztOS (2026-12-03).
 set -euo pipefail
 LAYER=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ROOT=$(cd "$LAYER/../.." && pwd)

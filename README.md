@@ -3,6 +3,16 @@
 **BETA-1.3** — the ztOS GSI (0.2.3) with ztOSIAL, and the Galaxy S9 (SM-G960N / starlte) device layer.
 What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 
+> **This fork adds the Samsung Galaxy S8+ (SM-G955F / dream2lte)**: the
+> device layer is in [devices/samsung-dream2lte](devices/samsung-dream2lte/README.md).
+> Credits:
+> - ztOS, ztMETRO, ztOSIAL, the installer and the Galaxy S9 port:
+>   [Zerone Laboratories](https://github.com/Zerone-Laboratories/ztOS)
+> - the S8+'s mainline kernel, drivers, boot shim and hardware notes that the
+>   port is built on: [proshiv85-byte/dream2lte-mainline](https://github.com/proshiv85-byte/dream2lte-mainline)
+> - the S8+ port (device layer, audio fix, vibration motor and LED driver):
+>   [homecharlygit](https://github.com/homecharlygit), with Claude (Anthropic)
+
 ztOS is a phone operating system: the **ztMETRO** shell (Windows Phone 8.1's
 look and motion) on Arch Linux ARM and mainline Linux, with its own apps, an
 updater and an SDK for apps in Python and Qt. The ztMETRO Shell and its components are written in C, and accelerated with OpenGL. Currently its ported for a Samsung Galaxy
@@ -55,7 +65,7 @@ From a Galaxy S9 running ztOS (taken from the live display with `scripts/phone-g
 | | |
 |---|---|
 | `ial/` | ztOSIAL: the hardware interfaces between the GSI and a phone ([ial/README.md](ial/README.md)) |
-| `devices/` | device layers: `samsung-starlte` (the S9) and `qemu-virt` |
+| `devices/` | device layers: `samsung-starlte` (the S9), `samsung-dream2lte` (the S8+), `fujitsu-arrows-tab` and `qemu-virt` |
 | `installer/` | `ztos`, the installer: builds ztOS and installs it in QEMU or on the phone |
 | `os/` | what makes the system ztOS: its packages, files (identity, session, updater, default tiles, fonts) and apps (Welcome, Updates) |
 | `ztmetro/` | the shell, its toolkit (ZrnMetroCore), the apps written with it (Settings, ZrnDevTest, Phone, Messaging, People) and the system daemons |

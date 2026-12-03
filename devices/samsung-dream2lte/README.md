@@ -1,7 +1,10 @@
 # ztOS device layer: Samsung Galaxy S8+ (SM-G955F, dream2lte)
 
-**Status: scaffold, untested on hardware.** Nothing here has booted ztOS on an
-S8+ yet. Keep TWRP in RECOVERY and a backup of BOOT and EFS before trying it.
+**Status: boots and runs ztOS on an SM-G955F** (tested 2026-12-03): display,
+touch, ztMETRO, speaker and headphones, WiFi, Bluetooth, vibration, the
+notification LED, charging and battery, CPU and GPU scaling, s2idle. Not yet:
+the modem, calls, sensors (see the end). Keep TWRP in RECOVERY and a backup of
+BOOT and EFS before trying it.
 
 Only the Exynos SM-G955F (and probably G955FD/N, untested). The US SM-G955U is
 a Snapdragon 835 phone and cannot use any of this.
@@ -111,3 +114,17 @@ after that, `ssh` to 172.16.42.1 over USB.
 | Mesa on the G71 | panfrost's `fwidth()` is wrong on the G71 (dream2lte-mainline `tools/mesa-g71`); ztMETRO may draw antialiased edges wrongly until that fix is packaged |
 | Flashing | manual only; no `scripts/flash*` for the S8+ |
 | Audio formats | the card offers S32 but it screeches (amp BCLK ratio, untested path); PipeWire is pinned to S16LE. Fix the driver or drop S32 from it |
+
+## Credits
+
+- **ztOS** (ztMETRO, ztOSIAL, the GSI, the installer, the Galaxy S9 port):
+  [Zerone Laboratories](https://github.com/Zerone-Laboratories/ztOS).
+- **dream2lte-mainline**: the S8+'s mainline kernel patches, device tree,
+  S-Boot shim, initramfs, `kfw` and the hardware notes this layer is built on,
+  by [proshiv85-byte](https://github.com/proshiv85-byte/dream2lte-mainline).
+- **The S8+ port**: this device layer, the ABOX start fix (kernel patch 0001),
+  the MAX77865 vibration motor and LED driver (0002), PipeWire settings and
+  first-boot firmware copy, by [homecharlygit](https://github.com/homecharlygit),
+  written with Claude (Anthropic).
+- Linux, Arch Linux ARM, PipeWire, BlueZ and the rest of the free software
+  ztOS runs on, under their own licences.
