@@ -1,0 +1,94 @@
+# ztOSIAL manifest: Samsung Galaxy S8+ (SM-G955F, dream2lte), Exynos 8895.
+# The GSI's ztos-iald serves each interface from the backend named here; see
+# design/ztOSIAL.md.
+#
+# The kernel is mainline (7.3/7.4) with the dream2lte-mainline patches
+# (https://github.com/proshiv85-byte/dream2lte-mainline), which expose
+# standard Linux nodes for most of this phone, so the generic backends do the
+# work. Paths below come from that kernel's drivers and device tree.
+# UNTESTED on hardware with ztOS.
+
+[device]
+codename = "samsung-dream2lte"
+name = "Samsung Galaxy S8+"
+form_factor = "phone"
+# 1440x2960 at 529 ppi, the same panel class as the S9's
+scale = 2.5
+
+[gsi]
+min = "0.2.3"
+
+[ial.Power1]
+backend = "generic"
+# The MAX77865's fuel gauge is driven by max17042 (it registers itself as a
+# "Battery" supply, which the generic backend finds by type); the charger
+# is the dream2lte patches' max77865-charger.
+charger = "/sys/class/power_supply/max77865-charger"
+# max17042 family: + charging, - draining, as ztOSIAL (same as the S9's
+# max1720x); +470 mA read while charging on the phone (2026-12-03).
+current_sign = 1
+current_node = "/sys/class/power_supply/max170xx_battery/current_now"
+
+[ial.Perf1]
+backend = "generic"
+# Mali-G71 MP20 at 0x13900000 (patch 0008), DVFS 260-546 MHz through ACPM.
+gpu_devfreq = "/sys/class/devfreq/13900000.gpu"
+# Mainline thermal zones (exynos8895_tmu) report millidegrees.
+thermal_unit = "millicelsius"
+# The kernel throttles the big cores at 80 C and the little at 90 C by
+# itself; these are only where a policy daemon would start to act.
+thermal_marks = [70, 76, 82]
+# No zrn-hotplug on this phone: the S9's module is Exynos 9810 only. Idle
+# cores are powered down by the kernel (PSCI + exynos8895-cpupm).
+hotplug = false
+keep_online = [0]
+# No per-core-count caps yet: the S9 needed them because four Mongoose cores
+# at full speed browned out its PMIC. The S8+'s kernel tops the Mongoose
+# cores at 2.314 GHz; measure before adding caps here.
+
+[ial.Display1]
+backend = "generic"
+# exynosdrm DECON-F with the panel's AOR brightness (patch 0013), 0-2916.
+node = "/sys/class/backlight/panel"
+
+[ial.Sleep1]
+backend = "generic"
+# s2idle through logind; no deep sleep on this kernel yet.
+
+# ---- optional interfaces: nothing to serve yet -------------------------------
+
+[ial.Sensors1]
+# Accelerometer, gyroscope, light and proximity are behind Samsung's sensor
+# hub MCU; the mainline kernel has no driver for it.
+backend = "none"
+
+[ial.Accel1]
+# No NPU/DSP offload: the generic backend reports the CPU.
+backend = "generic"
+
+[ial.Haptics1]
+# The MAX77865's motor driver on PWM1 (ztOS kernel patch max77865-pmic):
+# a force-feedback input device, "max77865-haptic".
+backend = "generic"
+device = "max77865-haptic"
+
+[ial.Lights1]
+# The MAX77865's RGB LED (the same driver); channel 0 is not fitted.
+backend = "generic"
+rgb = ["red:status", "green:status", "blue:status"]
+
+[ial.Modem1]
+# The Shannon CP boots and gives LTE data on rmnet0 with Samsung's cbd, but
+# there is no SMS/calls stack, and ztOSCoreNetworking speaks the S9's IPC.
+# A dream2lte backend (AT on /dev/umts_router) is still to be written.
+backend = "none"
+
+[ial.CallAudio1]
+# No earpiece, microphones or CP-to-ABOX voice path on this kernel yet.
+backend = "none"
+
+[ial.AudioDevice1]
+# Playback works (ABOX + CS47L93 headphones, MAX98506 speaker); the route is
+# set at boot by ztos-d2l-audio. The generic backend reports no speaker
+# protection, which is true: the vendor's Maxim DSM is not used.
+backend = "generic"

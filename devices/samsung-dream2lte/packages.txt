@@ -1,0 +1,9 @@
+# ztOS on the Galaxy S8+ (dream2lte): the kernel is ztOS's own boot image
+# (devices/samsung-dream2lte/kernel/build-boot.sh), never a package, and the
+# phone's firmware is copied from its own partitions at first boot
+# (ztos-d2l-firmware). alsa-utils (amixer) and mesa come with the GSI.
+
+# Bluetooth (BCM4361 on UART1, hci_bcm) and btmgmt, which sets its address
+# from EFS (ztos-d2l-btaddr).
+bluez
+bluez-utils

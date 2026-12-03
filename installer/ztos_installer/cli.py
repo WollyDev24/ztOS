@@ -6,6 +6,7 @@
     ztos install --target starlte   ztOS on a Galaxy S9
     ztos emulator                start the emulator with the ztOS installed there
     ztos build --target T        only build the system (for qemu: the disk too)
+    ztos build --target dream2lte   the Galaxy S8+'s root image (build-only, untested)
     ztos build --target gsi      the generic system image alone, for ztConflo (--gsi)
     ztos build --target gsi --arch x86_64   the same for PCs
     ztos install --target fujitsu-tablet    ztOS next to the system on a Fujitsu ARROWS Tab
@@ -114,6 +115,11 @@ def wizard(args) -> b.Settings:
 
 
 def cmd_install(args):
+    if getattr(args, "target", None) == "dream2lte":
+        # the S9's install path flashes the S9's partitions: never on an S8+
+        sys.exit("ztos: the Galaxy S8+ (dream2lte) is build-only for now: "
+                 "ztos build --target dream2lte, then flash by hand as "
+                 "devices/samsung-dream2lte/README.md says")
     mode = getattr(args, "mode", None)
     if not mode and not args.yes:
         print(BANNER)
@@ -223,7 +229,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command")
 
     def with_settings(p):
-        p.add_argument("--target", choices=["qemu", "starlte", "fujitsu-tablet", "gsi"])
+        p.add_argument("--target", choices=["qemu", "starlte", "dream2lte", "fujitsu-tablet", "gsi"])
         p.add_argument("--arch", choices=["aarch64", "x86_64"], help="the GSI's architecture (a device has its own)")
         p.add_argument("--user")
         p.add_argument("--password", help="(else asked; never stored)")
