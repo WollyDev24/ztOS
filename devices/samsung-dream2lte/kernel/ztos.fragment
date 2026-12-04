@@ -68,3 +68,10 @@ CONFIG_PSTORE_CONSOLE=y
 CONFIG_INPUT_MAX77865_PMIC=m
 CONFIG_PWM_SAMSUNG=y
 CONFIG_LEDS_TRIGGER_TIMER=y
+
+# ---- pacman's download sandbox (the App Store installs through pacman) -------
+# Without Landlock pacman 7 refuses to download: "restricting filesystem access
+# failed because Landlock is not supported by the kernel". CONFIG_LSM already
+# names landlock first.
+CONFIG_SECURITY=y
+CONFIG_SECURITY_LANDLOCK=y

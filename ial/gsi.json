@@ -30,7 +30,8 @@
    "MEMCG",
    "CPUSETS",
    "NAMESPACES",
-   "PSI"
+   "PSI",
+   "SECURITY_LANDLOCK"
   ],
   "soft": [
    "ANDROID_BINDER_IPC",

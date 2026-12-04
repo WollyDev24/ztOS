@@ -1,6 +1,9 @@
 [Unit]
 Description=Modem: load its driver and run Samsung's boot daemon (cbd)
 After=multi-user.target
+# the modem start is the device layer's; a phone without one (the S8+, until
+# its modem is ported) skips this instead of retrying every 20 s
+ConditionPathExists=/usr/local/sbin/ztoscorenetworking-modem
 
 [Service]
 ExecStart=/usr/local/sbin/ztoscorenetworking-modem

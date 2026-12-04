@@ -37,6 +37,16 @@ Phone details are for the Galaxy S9 (starlte) unless an entry says otherwise.
   of the S9's Exynos 9810 and Mali-G72, and lists the CPU clusters and the
   GPU's clock range as the kernel reports them. RAM is the real total.
 
+### Fixed
+
+- The App Store could not install anything on the S8+: pacman 7 sandboxes
+  its downloads with Landlock, which the S8+ kernel did not have
+  (`CONFIG_SECURITY_LANDLOCK` is now in `kernel/ztos.fragment`, and in the
+  GSI's hard kernel contract so no device kernel ships without it again).
+- `ztoscorenetworking-modem.service` retried a missing program every 20 s on
+  a phone with no modem start (the S8+); it is now skipped when the program
+  is not installed.
+
 ## [0.2.3-BETA-1.3-dream2lte-1] - 2026-12-03
 
 The first release of this fork, with the Samsung Galaxy S8+ (SM-G955F,
