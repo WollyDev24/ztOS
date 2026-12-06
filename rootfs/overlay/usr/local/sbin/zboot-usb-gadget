@@ -1,7 +1,7 @@
 #!/bin/sh
 # One composite gadget on the phone's only USB controller: an NCM network
-# (the phone is 172.16.42.1 and hands the host 172.16.42.2) and an ACM serial
-# port with a getty on ttyGS0.
+# (the phone is 172.16.42.1 and hands the host 172.16.42.2), an ACM serial
+# port with a getty on ttyGS0, and MTP (via FunctionFS + umtprd when present).
 g=/sys/kernel/config/usb_gadget/zboot
 [ -d "$g" ] && exit 0
 udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
@@ -13,11 +13,32 @@ echo 0x0104 > "$g/idProduct"
 echo "zboot" > "$g/strings/0x409/manufacturer"
 echo "ztOS phone" > "$g/strings/0x409/product"
 echo "ztos" > "$g/strings/0x409/serialnumber"
-echo "ncm+acm" > "$g/configs/c.1/strings/0x409/configuration"
+cfg="ncm+acm"
 echo 02:5a:42:00:00:01 > "$g/functions/ncm.usb0/dev_addr"
 echo 02:5a:42:00:00:02 > "$g/functions/ncm.usb0/host_addr"
 ln -s "$g/functions/ncm.usb0" "$g/configs/c.1/"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/"
+
+if [ -x /usr/local/sbin/umtprd ] && [ -f /etc/umtprd/umtprd.conf ] && \
+   mkdir -p "$g/functions/ffs.mtp" 2>/dev/null; then
+	mkdir -p /dev/ffs-mtp
+	if mountpoint -q /dev/ffs-mtp || mount -t functionfs mtp /dev/ffs-mtp; then
+		ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/"
+		setsid /usr/local/sbin/umtprd >/dev/null 2>&1 < /dev/null &
+		i=0
+		while [ ! -e /dev/ffs-mtp/ep1 ] && [ "$i" -lt 30 ]; do
+			sleep 0.1
+			i=$((i + 1))
+		done
+		if [ -e /dev/ffs-mtp/ep1 ]; then
+			cfg="ncm+acm+mtp"
+		else
+			rm -f "$g/configs/c.1/ffs.mtp"
+		fi
+	fi
+fi
+
+echo "$cfg" > "$g/configs/c.1/strings/0x409/configuration"
 echo "$udc" > "$g/UDC"
 ip link set usb0 up 2>/dev/null || true
 ip addr add 172.16.42.1/24 dev usb0 2>/dev/null || true

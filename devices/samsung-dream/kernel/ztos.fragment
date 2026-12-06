@@ -51,10 +51,11 @@ CONFIG_EROFS_FS_ZIP=y
 CONFIG_EROFS_FS_ZIP_DEFLATE=y
 CONFIG_EROFS_FS_ZIP_ZSTD=y
 
-# ---- the USB link (zboot-usb-gadget: NCM network + ACM serial) -------------
+# ---- the USB link (zboot-usb-gadget: NCM network + ACM serial + MTP) -------
 CONFIG_USB_CONFIGFS=y
 CONFIG_USB_CONFIGFS_NCM=y
 CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_F_FS=y
 
 # ---- crash logs (systemd-pstore, ztos-pstore-keep) -------------------------
 CONFIG_PSTORE=y
