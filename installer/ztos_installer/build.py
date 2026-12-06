@@ -46,7 +46,7 @@ class Fail(Exception):
 
 @dataclass
 class Settings:
-    target: str = "qemu"            # qemu | dream2lte | fujitsu-tablet | gsi (the generic system alone, as a tarball)
+    target: str = "qemu"            # qemu | dreamlte | dream2lte | fujitsu-tablet | gsi (the generic system alone, as a tarball)
     user: str = "ztos"
     password: str = "ztos"
     hostname: str = "ztos"
@@ -79,8 +79,8 @@ def say(*words):
 
 # a target's device layer (devices/<dir>/: manifest, layer.sh, packages.txt);
 # the GSI has none (design/ztOSIAL.md)
-DEVICES = {"dream2lte": "samsung-dream2lte", "qemu": "qemu-virt",
-           "fujitsu-tablet": "fujitsu-arrows-tab"}
+DEVICES = {"dreamlte": "samsung-dreamlte", "dream2lte": "samsung-dream2lte",
+           "qemu": "qemu-virt", "fujitsu-tablet": "fujitsu-arrows-tab"}
 # each device's architecture (aarch64 when not named here)
 ARCHES = {"fujitsu-tablet": "x86_64"}
 # targets whose system is handed over as a tarball of the root (a PC's
@@ -231,7 +231,7 @@ rm -f "$R/etc/resolv.conf"; cp -L /etc/resolv.conf "$R/etc/resolv.conf"
 ch() { chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 "$@"; }
 P="pacman --disable-sandbox --noconfirm"
 
-if [ "$TARGET" = dream2lte ]; then
+if [ "$TARGET" = dream2lte ] || [ "$TARGET" = dreamlte ]; then
 	# the kernel is ztOS's own boot image there, never a package
 	sed -i 's/^#\?IgnorePkg *=.*/IgnorePkg   = linux-aarch64 linux-aarch64-headers/' "$R/etc/pacman.conf"
 fi
@@ -456,7 +456,7 @@ fi
 step "writing the system image"
 # Re-arm first boot even when building from a previously used root tree.
 # The image filesystem is smaller than the phone's USERDATA partition.
-if [ "$TARGET" = dream2lte ]; then
+if [ "$TARGET" = dream2lte ] || [ "$TARGET" = dreamlte ]; then
 	touch "$R/etc/zboot-firstboot"
 fi
 umount -l "$R/var/cache/pacman/pkg" 2>/dev/null || true

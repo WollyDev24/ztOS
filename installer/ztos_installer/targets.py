@@ -88,30 +88,35 @@ def screenshot(path: Path) -> bool:
     return path.exists() or ppm.exists()
 
 
-# --- the Galaxy S8+ -------------------------------------------------------------
+# --- the Galaxy S8 / S8+ --------------------------------------------------------
 
-PHONE_GUIDE = """
-Installing ztOS on a Samsung Galaxy S8+ (SM-G955F, "dream2lte")
-===============================================================
+def phone_guide(target: str = "dream2lte") -> str:
+    label = "Samsung Galaxy S8 (SM-G950F, \"dreamlte\")" if target == "dreamlte" else "Samsung Galaxy S8+ (SM-G955F, \"dream2lte\")"
+    return f"""
+Installing ztOS on a {label}
+{'=' * (19 + len(label))}
 
-The installer builds the S8+'s system; writing it to the phone is done by
+The installer builds the phone's system; writing it to the phone is done by
 hand, from TWRP, because a wrong partition here costs the phone its identity.
 Everything on the phone's user data partition is ERASED. Never write EFS.
 
-  1. Build the kernel and boot image (see devices/samsung-dream2lte/README.md):
-       devices/samsung-dream2lte/kernel/build-boot.sh --dev-recovery
+  1. Build the kernel and boot image (see devices/samsung-{target}/README.md):
+       devices/samsung-{target}/kernel/build-boot.sh --dev-recovery
   2. Build the system:
-       installer/ztos build --target dream2lte
+       installer/ztos build --target {target}
   3. Start TWRP (Volume Up + Bixby + Power), plug the phone in, and back up
      BOOT, RECOVERY and EFS to this computer.
-  4. Write build/ztos/dream2lte/root.img to USERDATA and
-     out/ztos-dream2lte-boot.img to BOOT, checking each with sha256sum.
+  4. Write build/ztos/{target}/root.img to USERDATA and
+     out/ztos-{target}-boot.img to BOOT, checking each with sha256sum.
   5. Reboot to system. The first start copies the firmware and reboots once;
      then ssh to 172.16.42.1 over USB.
 
 The exact commands are in devices/samsung-dream2lte/README.md
 ("Installing by hand").
 """
+
+
+PHONE_GUIDE = phone_guide("dream2lte")
 
 
 # --- a PC: a btrfs subvolume next to the system already there ---------------------

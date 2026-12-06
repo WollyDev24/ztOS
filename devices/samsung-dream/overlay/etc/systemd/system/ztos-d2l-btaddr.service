@@ -1,0 +1,12 @@
+[Unit]
+Description=Galaxy S8+: set the Bluetooth address from EFS
+After=local-fs.target systemd-udevd.service ztos-d2l-firmware.service
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ztos-d2l-btaddr
+
+[Install]
+WantedBy=bluetooth.target

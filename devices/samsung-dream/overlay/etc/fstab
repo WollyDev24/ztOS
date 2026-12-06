@@ -1,0 +1,5 @@
+# ztOS on the Galaxy S8+ (dream2lte). The initramfs finds the root by its GPT
+# name (USERDATA: sda27 on most units, sda28 on some); here it is named by the
+# label the installer gives the image, never by device node.
+LABEL=ztos-root  /  ext4  rw,noatime,errors=remount-ro  0  1
+binder  /dev/binderfs  binder  defaults,nofail  0  0

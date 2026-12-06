@@ -57,27 +57,34 @@ static int n_items, shown = -1;	/* shown: the item on the detail page */
 static bool loaded;
 
 /* The units that are ztOS beyond ztOSCOR-U's own list. */
-static const struct { enum kind kind; const char *id, *title; } extras[] = {
-	{ K_SYSTEM, "ztoscoru.service", "ztOSCOR-U" },
-	{ K_SYSTEM, "zrn-bluetooth.service", "Bluetooth controller" },
-	{ K_SYSTEM, "zrn-bluetooth-addr.service", "Bluetooth address" },
-	{ K_SYSTEM, "bluetooth.service", "Bluetooth (BlueZ)" },
-	{ K_SYSTEM, "NetworkManager.service", "Networking" },
-	{ K_SYSTEM, "zrn-charge.service", "Charging" },
-	{ K_SYSTEM, "zrn-cpuidle.service", "Processor idle states" },
-	{ K_SYSTEM, "ztos-panel-selfmask.service", "Display self mask" },
-	{ K_SYSTEM, "ztos-pstore-keep.service", "Crash log keeper" },
-	{ K_SYSTEM, "zboot-usb-gadget.service", "USB networking" },
-	{ K_SYSTEM, "ztos-update-check.timer", "Update check" },
-	{ K_SYSTEM, "sshd.service", "SSH" },
-	{ K_SYSTEM, "greetd.service", "Session manager" },
-	{ K_USER, "pipewire.service", "Audio (PipeWire)" },
-	{ K_USER, "wireplumber.service", "Audio policy (WirePlumber)" },
-	{ K_USER, "pipewire-pulse.service", "Audio for PulseAudio programs" },
-	{ K_SESSION, "ztmetro", "ztMETRO shell" },
-	{ K_SESSION, "ztnotifyd", "Notifications" },
-	{ K_SESSION, "ztos-bt-state", "Bluetooth status" },
+static const struct { enum kind kind; const char *id, *title; bool optional; } extras[] = {
+	{ K_SYSTEM, "ztoscoru.service", "ztOSCOR-U", false },
+	{ K_SYSTEM, "zrn-bluetooth.service", "Bluetooth controller", true },
+	{ K_SYSTEM, "zrn-bluetooth-addr.service", "Bluetooth address", true },
+	{ K_SYSTEM, "bluetooth.service", "Bluetooth (BlueZ)", false },
+	{ K_SYSTEM, "NetworkManager.service", "Networking", false },
+	{ K_SYSTEM, "zrn-charge.service", "Charging", true },
+	{ K_SYSTEM, "zrn-cpuidle.service", "Processor idle states", true },
+	{ K_SYSTEM, "ztos-panel-selfmask.service", "Display self mask", true },
+	{ K_SYSTEM, "ztos-pstore-keep.service", "Crash log keeper", false },
+	{ K_SYSTEM, "zboot-usb-gadget.service", "USB networking", false },
+	{ K_SYSTEM, "ztos-update-check.timer", "Update check", false },
+	{ K_SYSTEM, "sshd.service", "SSH", false },
+	{ K_SYSTEM, "greetd.service", "Session manager", false },
+	{ K_USER, "pipewire.service", "Audio (PipeWire)", false },
+	{ K_USER, "wireplumber.service", "Audio policy (WirePlumber)", false },
+	{ K_USER, "pipewire-pulse.service", "Audio for PulseAudio programs", false },
+	{ K_SESSION, "ztmetro", "ztMETRO shell", false },
+	{ K_SESSION, "ztnotifyd", "Notifications", false },
+	{ K_SESSION, "ztos-bt-state", "Bluetooth status", false },
 };
+
+static bool unit_installed(const char *id) {
+	char p1[256], p2[256];
+	snprintf(p1, sizeof(p1), "/etc/systemd/system/%s", id);
+	snprintf(p2, sizeof(p2), "/usr/lib/systemd/system/%s", id);
+	return access(p1, F_OK) == 0 || access(p2, F_OK) == 0;
+}
 
 static struct item *add(enum kind kind, const char *id, const char *title) {
 	for (int i = 0; i < n_items; i++) {
@@ -127,6 +134,9 @@ static void load_list(void) {
 		fclose(f);
 	}
 	for (size_t i = 0; i < sizeof(extras) / sizeof(extras[0]); i++) {
+		if (extras[i].optional && !unit_installed(extras[i].id)) {
+			continue;
+		}
 		add(extras[i].kind, extras[i].id, extras[i].title);
 	}
 }
@@ -629,18 +639,18 @@ static const struct device {
 	int radio;
 } devices[] = {
 	{ "Display", { "/sys/class/drm/card0-DSI-1", "/sys/class/drm/card1-DSI-1", "/sys/class/graphics/fb0" }, "no panel driver" },
-	{ "Display brightness", { "/sys/class/backlight/s9p-panel/brightness" }, "no backlight device: dimmed in software" },
+	{ "Display brightness", { "/sys/class/backlight/s9p-panel/brightness", "/sys/class/backlight/panel/brightness" }, "no backlight device: dimmed in software" },
 	{ "Graphics", { "/sys/class/devfreq/17500000.gpu", "/sys/class/devfreq/13900000.gpu", "/sys/bus/platform/drivers/panfrost" }, "no GPU driver" },
 	{ "Touch screen", { "/sys/bus/i2c/drivers/s6sy761" }, "no touch driver" },
 	{ "Wi-Fi", { "/sys/class/net/wlp1s0", "/sys/class/net/wlan0" }, "no Wi-Fi interface", "NetworkManager.service", 1 },
 	{ "Bluetooth", { "/sys/class/bluetooth/hci0" }, "no controller", "zrn-bluetooth.service", 2 },
 	{ "Mobile network", { "/dev/umts_ipc0", "/sys/module/zrn_modem" }, "no modem driver", "ztoscorenetworking-modem.service" },
 	{ "Battery", { "/sys/class/power_supply/max170xx_battery" }, "no fuel gauge" },
-	{ "Charger", { "/sys/class/power_supply/max77705-charger" }, "no charger driver", "zrn-charge.service" },
+	{ "Charger", { "/sys/class/power_supply/max77705-charger", "/sys/class/power_supply/max77865-charger" }, "no charger driver", "zrn-charge.service" },
 	{ "Sound", { "/proc/asound/ZrnAbox", "/proc/asound/card0" }, "no sound card", "ztoscirrusaudio.service" },
 	{ "Sensors", { "/sys/module/zrn_bbd", "/run/ztoscsf-sensors/light" }, "no sensor hub", "ztoscsf-sensord.service" },
-	{ "Vibration", { "/sys/module/zrn_haptic" }, "no haptics driver", "zrn_haptic" },
-	{ "Notification light", { "/sys/module/zrn_led" }, "no LED driver", "zrn_led" },
+	{ "Vibration", { "/sys/module/zrn_haptic", "/sys/bus/i2c/drivers/max77865-pmic" }, "no haptics driver", "zrn_haptic" },
+	{ "Notification light", { "/sys/module/zrn_led", "/sys/class/leds/red:status" }, "no LED driver", "zrn_led" },
 	{ "Flashlight", { "/sys/class/leds/white:torch" }, "no flash driver" },
 	{ "Camera", { "/dev/video0" }, "not supported yet" },
 	{ "Fingerprint", { NULL }, "not supported: held by the secure world" },

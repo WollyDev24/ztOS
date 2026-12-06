@@ -1,20 +1,23 @@
-# ztOS for the Galaxy S8+
+# ztOS for the Galaxy S8 & S8+
 
-**BETA-1.3** — the ztOS GSI (0.2.3) with ztOSIAL, and the Samsung Galaxy S8+
-(SM-G955F / dream2lte) device layer. What changed in each release:
+**BETA-1.3** — the ztOS GSI (0.2.3) with ztOSIAL, and the Samsung Galaxy S8
+(SM-G950F / `dreamlte`) & S8+ (SM-G955F / `dream2lte`) device layers. What changed in each release:
 [CHANGELOG.md](CHANGELOG.md).
 
 > **This is a fork of [Zerone Laboratories' ztOS](https://github.com/Zerone-Laboratories/ztOS)
-> that runs it on the Samsung Galaxy S8+ (SM-G955F / dream2lte).** The
-> upstream Galaxy S9 (starlte) port is not in this tree: use upstream for the S9.
-> The device layer is in [devices/samsung-dream2lte](devices/samsung-dream2lte/README.md).
+> that runs it on the Samsung Galaxy S8 (SM-G950F / `dreamlte`) and Galaxy S8+ (SM-G955F / `dream2lte`).**
+> The upstream Galaxy S9 (starlte) port is not in this tree: use upstream for the S9.
+> The device layers are in [devices/samsung-dreamlte](devices/samsung-dreamlte/README.md),
+> [devices/samsung-dream2lte](devices/samsung-dream2lte/README.md), and [devices/samsung-dream](devices/samsung-dream/).
 > Credits:
 > - ztOS, ztMETRO, ztOSIAL, the GSI and the installer:
 >   [Zerone Laboratories](https://github.com/Zerone-Laboratories/ztOS)
-> - the S8+'s mainline kernel, drivers, boot shim and hardware notes that the
+> - the S8/S8+'s mainline kernel, drivers, boot shim and hardware notes that the
 >   port is built on: [proshiv85-byte/dream2lte-mainline](https://github.com/proshiv85-byte/dream2lte-mainline)
 > - the S8+ port (device layer, audio fix, vibration motor and LED driver):
 >   [homecharlygit](https://github.com/homecharlygit), with Claude (Anthropic)
+> - Galaxy S8 (`dreamlte`) bring-up, touchscreen/front camera/torch/Wi-Fi NVRAM fixes:
+>   [WollyDev24](https://github.com/WollyDev24)
 
 ztOS is a phone operating system: the **ztMETRO** shell (Windows Phone 8.1's
 look and motion) on Arch Linux ARM and mainline Linux, with its own apps, an
@@ -26,8 +29,9 @@ on the Galaxy S8+ (Exynos 8895), in QEMU, and on a Fujitsu ARROWS Tab.
 
 >Your warranty is now void. I am not responsible for bricked devices, dead SD cards, thermonuclear war, or you getting fired because the alarm app failed. Please do some research if you have any concerns about features included in this ROM before flashing it! YOU are choosing to make these modifications, and if you point the finger at me for messing up your device, I will laugh at you.
 
-**To install it on the S8+:** build the kernel and the system, then flash them
-by hand from TWRP, as [devices/samsung-dream2lte/README.md](devices/samsung-dream2lte/README.md)
+**To install it on the S8 / S8+:** build the kernel (`devices/samsung-dreamlte/kernel/build-boot.sh --dev-recovery`
+or `devices/samsung-dream2lte/kernel/build-boot.sh --dev-recovery`) and the system (`installer/ztos build --target dreamlte`
+or `dream2lte`), then flash them by hand from TWRP, as [devices/samsung-dream2lte/README.md](devices/samsung-dream2lte/README.md)
 says (`installer/ztos guide` prints the short version). To try ztOS on a
 computer: `installer/ztos install --target qemu` (see [installer/README.md](installer/README.md)).
 
@@ -47,7 +51,7 @@ tree, and `scripts/split/split.py` cuts it into them.
 | [ztos-build](https://github.com/Zerone-Laboratories/ztos-build) | the installer and `ztos build --target gsi` |
 | [ztos-devices](https://github.com/Zerone-Laboratories/ztos-devices) | ztConflo's registry of phones |
 | [ztconflo](https://github.com/Zerone-Laboratories/ztconflo) | builds ztOS for other phones, from the GSI (`--gsi`) |
-| `devices/samsung-dream2lte` (this fork) | the Galaxy S8+'s device layer: kernel patches and build, firmware copy, ztOSIAL manifest |
+| `devices/samsung-dream`, `samsung-dreamlte`, `samsung-dream2lte` (this fork) | the Galaxy S8 & S8+ device layers: shared Exynos 8895 kernel patches and build, firmware copy, ztOSIAL manifest |
 
 ## Screenshots
 
@@ -69,8 +73,8 @@ From the Galaxy S8+ (SM-G955F) running this fork, taken on the phone with
 | | |
 |---|---|
 | `ial/` | ztOSIAL: the hardware interfaces between the GSI and a phone ([ial/README.md](ial/README.md)) |
-| `devices/` | device layers: `samsung-dream2lte` (the S8+), `fujitsu-arrows-tab` and `qemu-virt` |
-| `devices/samsung-dream2lte/kernel/` | the S8+'s boot image: mainline with dream2lte-mainline's patches and ztOS's own (`patches/`), built by `build-boot.sh` |
+| `devices/` | device layers: `samsung-dream` (shared Exynos 8895 base), `samsung-dreamlte` (S8), `samsung-dream2lte` (S8+), `fujitsu-arrows-tab` and `qemu-virt` |
+| `devices/samsung-dream/kernel/` | the S8/S8+ boot image: mainline with dream2lte-mainline's patches and ztOS's own (`patches/`), built by `build-boot.sh` |
 | `installer/` | `ztos`, the installer: builds ztOS, installs it in QEMU or on a PC, builds the S8+'s system |
 | `os/` | what makes the system ztOS: its packages, files (identity, session, updater, default tiles, fonts) and apps (Welcome, Updates) |
 | `ztmetro/` | the shell, its toolkit (ZrnMetroCore), the apps written with it (Settings, ZrnDevTest, Phone, Messaging, People) and the system daemons |
@@ -138,7 +142,7 @@ notes say what. **Not started**: nothing yet.
 | Input | Touchscreen, power and volume keys | Works | |
 | Input | Vibration | Works | MAX77865 motor on the SoC's PWM, ztOS's own driver (patch 0002) |
 | Input | Notification light | Works | MAX77865 RGB LED, `red/green/blue:status` |
-| 3D | GPU | Partial | Mali-G71 through Panfrost in the kernel; Mesa on the phone is not set up for it yet |
+| 3D | GPU | Works | Mali-G71 MC20 through Panfrost + Mesa |
 | CPU | All 8 cores, frequency scaling | Works | zrnperfd caps the clusters when idle and lifts them on touch |
 | Power | Battery and charger, s2idle | Works | MAX77865 charger, max17042 gauge |
 | Network | Wi-Fi | Works | BCM4361; firmware copied from the phone's VENDOR at first boot |
@@ -148,8 +152,8 @@ notes say what. **Not started**: nothing yet.
 | Audio | Earpiece, microphones | Not started | |
 | Modem | SIM, data, SMS, calls | Not started | Needs `cbd` on a copy of EFS, never the real one |
 | Sensors | Light, motion | Not started | |
-| Camera | Cameras | Not started | |
-| Other | NFC, fingerprint, GPS | Not started | |
+| Camera | Cameras | Partial | Front camera (`s5k3h1`) and torch (`white:torch`) work on `dreamlte`; rear (`S5K2L2`) not ported yet |
+| Other | NFC, fingerprint, GPS | Not started | Fingerprint uses TrustZone (Kinibi) secure-mode |
 
 ### Software
 

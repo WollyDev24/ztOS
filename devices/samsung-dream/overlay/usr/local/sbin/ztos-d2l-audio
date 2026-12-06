@@ -1,0 +1,30 @@
+#!/bin/sh
+# Galaxy S8+: the sound card's output route at boot. The card "dream2lte"
+# (ABOX DSP -> CS47L93 codec for the headphones on HPOUT2, MAX98506 amplifier
+# on UAIF4 for the loudspeaker) plays to one of them, picked with the
+# "Output" control. There is no jack detection yet, so the route is fixed:
+# OUTPUT=Speaker (default) or OUTPUT=Headphones in /etc/ztos/d2l-audio.conf.
+# From dream2lte-mainline's rootfs/armtix-audio and notes/loudspeaker.md.
+set -u
+OUTPUT=Speaker
+[ -r /etc/ztos/d2l-audio.conf ] && . /etc/ztos/d2l-audio.conf
+
+CARD=
+i=0	# the card appears once the ABOX firmware is up
+while [ $i -lt 30 ]; do
+	for c_name in dreamlte dream2lte; do
+		if [ -e "/proc/asound/$c_name" ]; then
+			CARD=$c_name
+			break 2
+		fi
+	done
+	sleep 0.5; i=$((i + 1))
+done
+[ -n "$CARD" ] || { echo "ztos-d2l-audio: no dreamlte/dream2lte sound card" >&2; exit 1; }
+
+c="amixer -c $CARD -q cset"
+# the headphone path, so switching Output later is enough
+$c name="HPOUT2 Digital Switch" on
+$c name="HPOUT2L Input 1" AIF1RX1
+$c name="HPOUT2R Input 1" AIF1RX2
+exec $c name="Output" "$OUTPUT"

@@ -80,7 +80,8 @@ static struct {
 	enum source_kind kind;
 	char name[80];		/* what the status line says */
 	int w, h;
-	size_t stride;		/* YUYV bytes per row, including device padding */
+	uint32_t pixfmt;
+	size_t stride;		/* bytes per row, including device padding */
 	cairo_surface_t *frame;	/* what the viewfinder and the captures show */
 	unsigned rev;
 
@@ -90,10 +91,10 @@ static struct {
 	double rate;
 
 	/* a camera, if the kernel ever gives us one */
-	int fd;
+	int fd, lens_fd;
 	struct { void *start; size_t len; } buf[4];
 	int nbuf;
-} src = { .kind = SRC_SCENE, .w = FRAME_W, .h = FRAME_H, .rate = 15, .fd = -1 };
+} src = { .kind = SRC_SCENE, .w = FRAME_W, .h = FRAME_H, .rate = 15, .fd = -1, .lens_fd = -1 };
 
 static struct {
 	enum mode mode;
@@ -255,6 +256,10 @@ static void frame_alloc(int w, int h) {
 
 static void source_stop(void) {
 	raw_close();
+	if (src.lens_fd >= 0) {
+		close(src.lens_fd);
+		src.lens_fd = -1;
+	}
 	if (src.fd >= 0) {
 		zmc_watch_fd(src.fd, NULL, NULL);
 		if (src.nbuf) {
@@ -288,21 +293,38 @@ static bool v4l2_open(const char *dev) {
 		close(fd);
 		return false;
 	}
+	bool is_csis = strcmp((const char *)cap.driver, "exynos8895-csis") == 0;
 	struct v4l2_format fmt;
 	memset(&fmt, 0, sizeof(fmt));
 	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	fmt.fmt.pix.width = FRAME_W;
-	fmt.fmt.pix.height = FRAME_H;
-	fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+	fmt.fmt.pix.width = is_csis ? 1632 : FRAME_W;
+	fmt.fmt.pix.height = is_csis ? 1224 : FRAME_H;
+	fmt.fmt.pix.pixelformat = is_csis ? v4l2_fourcc('p', 'g', 'A', 'A') : V4L2_PIX_FMT_YUYV;
 	fmt.fmt.pix.field = V4L2_FIELD_NONE;
 	if (ioctl(fd, VIDIOC_S_FMT, &fmt) != 0 ||
-			fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV ||
+			(fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV &&
+			 fmt.fmt.pix.pixelformat != v4l2_fourcc('p', 'g', 'A', 'A')) ||
 			fmt.fmt.pix.width < 16 || fmt.fmt.pix.width > 4096 ||
 			fmt.fmt.pix.height < 16 || fmt.fmt.pix.height > 4096 ||
 			(fmt.fmt.pix.width & 1) ||
-			fmt.fmt.pix.bytesperline < fmt.fmt.pix.width * 2) {
+			fmt.fmt.pix.bytesperline < (fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV ? fmt.fmt.pix.width * 2 : (fmt.fmt.pix.width * 5) / 4)) {
 		close(fd);
 		return false;
+	}
+	if (is_csis) {
+		/* Raise sensor analogue gain for indoor visibility and focus lens */
+		int sfd = open("/dev/v4l-subdev0", O_RDWR | O_CLOEXEC);
+		if (sfd >= 0) {
+			struct v4l2_control c = { .id = V4L2_CID_ANALOGUE_GAIN, .value = 256 };
+			ioctl(sfd, VIDIOC_S_CTRL, &c);
+			close(sfd);
+		}
+		int lfd = open("/dev/v4l-subdev1", O_RDWR | O_CLOEXEC);
+		if (lfd >= 0) {
+			struct v4l2_control c = { .id = V4L2_CID_FOCUS_ABSOLUTE, .value = 256 };
+			ioctl(lfd, VIDIOC_S_CTRL, &c);
+			src.lens_fd = lfd;
+		}
 	}
 	struct v4l2_requestbuffers req;
 	memset(&req, 0, sizeof(req));
@@ -314,6 +336,7 @@ static bool v4l2_open(const char *dev) {
 		return false;
 	}
 	src.fd = fd;
+	src.pixfmt = fmt.fmt.pix.pixelformat;
 	src.stride = fmt.fmt.pix.bytesperline;
 	for (unsigned i = 0; i < req.count; i++) {
 		struct v4l2_buffer b = { .type = fmt.type,
@@ -340,9 +363,13 @@ static bool v4l2_open(const char *dev) {
 		source_stop();	/* what was mapped, if anything */
 		return false;
 	}
-	frame_alloc(fmt.fmt.pix.width, fmt.fmt.pix.height);
+	if (is_csis) {
+		frame_alloc(fmt.fmt.pix.height / 4, fmt.fmt.pix.width / 4);
+	} else {
+		frame_alloc(fmt.fmt.pix.width, fmt.fmt.pix.height);
+	}
 	snprintf(src.name, sizeof(src.name), "%s %dx%d", dev,
-		fmt.fmt.pix.width, fmt.fmt.pix.height);
+		src.w, src.h);
 	return true;
 }
 
@@ -1855,21 +1882,70 @@ static void tick(void) {
 	}
 }
 
+/* MIPI packed RAW10 GRBG (pgAA) 1632x1224 -> 4x4 downsampled + 270 deg rotated 306x408 ARGB32. */
+static void sgrbg10p_frame(const uint8_t *in) {
+	double ev = pow(2.0, (ui.ctl[4] - 6) * 0.5);
+	static const double wb[5][3] = { { 1, 1, 1 }, { 1.10, 1.0, 0.86 },
+		{ 1.0, 1.0, 1.05 }, { 0.9, 1.06, 1.0 }, { 1.15, 1.02, 0.80 } };
+	const double *k = wb[ui.ctl[0]];
+	int rg[256], gg[256], bg[256];
+	for (int i = 0; i < 256; i++) {
+		int v = i > 16 ? i - 16 : 0; /* black level 64 in 10-bit = 16 in 8-bit */
+		int rv = (int)(v * ev * k[0] * 1.65);
+		int gv = (int)(v * ev * k[1] * 0.85);
+		int bv = (int)(v * ev * k[2] * 1.35);
+		rg[i] = rv > 255 ? 255 : rv;
+		gg[i] = gv > 255 ? 255 : gv;
+		bg[i] = bv > 255 ? 255 : bv;
+	}
+	uint8_t *out = (uint8_t *)cairo_image_surface_get_data(src.frame);
+	int stride = cairo_image_surface_get_stride(src.frame);
+	int in_w = src.h * 4, in_h = src.w * 4; /* 1632 x 1224 */
+	for (int y = 0; y + 3 < in_h; y += 4) {
+		const uint8_t *r0 = in + (size_t)y * src.stride;
+		const uint8_t *r1 = in + (size_t)(y + 1) * src.stride;
+		int ox = src.w - 1 - (y >> 2);
+		for (int x = 0; x + 3 < in_w; x += 4) {
+			size_t o = ((size_t)x * 5) >> 2;
+			/* 4 pixels in 5 bytes: [G0, R0, G1, R1, LSBs]; take first 2x2 quad */
+			int g0 = r0[o], r00 = r0[o + 1], b0 = r1[o], g1 = r1[o + 1];
+			int oy = src.h - 1 - (x >> 2);
+			uint32_t *px = (uint32_t *)(out + (size_t)oy * stride);
+			px[ox] = 0xff000000u | (uint32_t)rg[r00] << 16 |
+				(uint32_t)gg[(g0 + g1) >> 1] << 8 | (uint32_t)bg[b0];
+		}
+	}
+	cairo_surface_mark_dirty(src.frame);
+	src.rev++;
+}
+
 static void v4l2_ready(int fd, void *data) {
-	struct v4l2_buffer b;
-	memset(&b, 0, sizeof(b));
-	b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	b.memory = V4L2_MEMORY_MMAP;
-	if (ioctl(fd, VIDIOC_DQBUF, &b) != 0) {
+	struct v4l2_buffer b, last;
+	bool have = false;
+	for (;;) {
+		memset(&b, 0, sizeof(b));
+		b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		b.memory = V4L2_MEMORY_MMAP;
+		if (ioctl(fd, VIDIOC_DQBUF, &b) != 0)
+			break;
+		if (have)
+			ioctl(fd, VIDIOC_QBUF, &last);
+		last = b;
+		have = true;
+	}
+	if (!have || last.index >= (unsigned)src.nbuf)
 		return;
+	int need_h = (src.pixfmt == v4l2_fourcc('p', 'g', 'A', 'A')) ? src.w * 4 : src.h;
+	if (!(last.flags & V4L2_BUF_FLAG_ERROR) &&
+			last.bytesused >= src.stride * need_h &&
+			src.buf[last.index].len >= src.stride * need_h) {
+		if (src.pixfmt == v4l2_fourcc('p', 'g', 'A', 'A')) {
+			sgrbg10p_frame((const uint8_t *)src.buf[last.index].start);
+		} else {
+			yuyv_frame((const uint8_t *)src.buf[last.index].start);
+		}
 	}
-	if (b.index >= (unsigned)src.nbuf) return;
-	if (!(b.flags & V4L2_BUF_FLAG_ERROR) &&
-			b.bytesused >= src.stride * src.h &&
-			src.buf[b.index].len >= src.stride * src.h) {
-		yuyv_frame((const uint8_t *)src.buf[b.index].start);
-	}
-	ioctl(fd, VIDIOC_QBUF, &b);
+	ioctl(fd, VIDIOC_QBUF, &last);
 	frame_arrived();
 	zmc_present();
 }
@@ -1899,12 +1975,31 @@ static bool back(void) {
 	return false;
 }
 
+static bool find_csis_device(char *out, size_t len) {
+	for (int i = 0; i < 8; i++) {
+		snprintf(out, len, "/dev/video%d", i);
+		int fd = open(out, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0) continue;
+		struct v4l2_capability cap;
+		bool ok = ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 &&
+			strcmp((const char *)cap.driver, "exynos8895-csis") == 0;
+		close(fd);
+		if (ok) return true;
+	}
+	return false;
+}
+
 static void arrived(int page) {
 	(void)page;
 	grain_make();
 	white_make();
 	roll_scan();
 	thumb_load();
+	static char csis_dev[32];
+	if (!device_path && !replay_path && access(RAW_DEV, F_OK) != 0 &&
+			find_csis_device(csis_dev, sizeof(csis_dev))) {
+		device_path = csis_dev;
+	}
 	source_start(device_path ? SRC_V4L2 : replay_path ? SRC_REPLAY :
 		access(RAW_DEV, F_OK) == 0 ? SRC_RAW : SRC_SCENE);
 	if (src.kind == SRC_SCENE) {
@@ -2015,8 +2110,21 @@ int main(int argc, char **argv) {
 		if (dial_arg < -1 || dial_arg >= N_CONTROLS) return 2;
 		return render_png(out_png, dial_arg);
 	}
-	if (!device_path && !replay_path && access("/dev/video0", R_OK | W_OK) == 0) {
-		device_path = "/dev/video0";
+	static char auto_dev[32];
+	if (!device_path && !replay_path && access(RAW_DEV, F_OK) != 0) {
+		if (find_csis_device(auto_dev, sizeof(auto_dev))) {
+			device_path = auto_dev;
+		} else if (access("/dev/video0", R_OK | W_OK) == 0) {
+			int fd = open("/dev/video0", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+			if (fd >= 0) {
+				struct v4l2_capability cap;
+				if (ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 &&
+						((cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps : cap.capabilities) & V4L2_CAP_VIDEO_CAPTURE)) {
+					device_path = "/dev/video0";
+				}
+				close(fd);
+			}
+		}
 	}
 	int status = zmc_run(&camera, 0);
 	record_stop(NULL);

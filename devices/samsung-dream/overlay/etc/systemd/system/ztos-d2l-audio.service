@@ -1,0 +1,11 @@
+[Unit]
+Description=Galaxy S8+: sound card output route (speaker or headphones)
+After=sound.target ztos-d2l-firmware.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ztos-d2l-audio
+
+[Install]
+WantedBy=multi-user.target
