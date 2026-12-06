@@ -976,6 +976,8 @@ struct zt_server {
 	char dialog_act1[64];
 	char dialog_btn2[64];
 	char dialog_act2[64];
+	char dialog_btn3[64];
+	char dialog_act3[64];
 	double dialog_btn_y, dialog_btn_h;
 	bool dialog_stacked;
 	struct zt_layer dialog_layer;
@@ -1210,6 +1212,9 @@ struct zt_server {
 	int hwkey_held;			/* the nav button whose own key is down; -1: none */
 	bool hwkey_long;		/* ... and held long enough to count as a long press */
 	struct wl_event_source *hwkey_timer;
+	bool power_held;
+	bool power_long;
+	struct wl_event_source *power_timer;
 
 	/* on-screen keyboard */
 	struct wlr_keyboard vkbd;
@@ -15086,7 +15091,9 @@ static void draw_dialog(struct zt_server *server) {
     if (server->auth_active) btn_y += 90;
 
 	bool stack_buttons = false;
-	if (server->dialog_btn2[0]) {
+	if (server->dialog_btn3[0]) {
+		stack_buttons = true;
+	} else if (server->dialog_btn2[0]) {
 		double btn_gap = 12.0;
 		double half_w = (content_w - btn_gap) / 2.0;
 		double tw1 = text_width(server->dialog_btn1, FONT_REGULAR, 15.0);
@@ -15097,7 +15104,8 @@ static void draw_dialog(struct zt_server *server) {
 	}
 	server->dialog_stacked = stack_buttons;
 
-	double total_h = stack_buttons ? (btn_y + 2 * btn_h + 12.0 + 20.0) : (btn_y + btn_h + 20.0);
+	int n_btns = server->dialog_btn3[0] ? 3 : (server->dialog_btn2[0] ? 2 : 1);
+	double total_h = stack_buttons ? (btn_y + n_btns * btn_h + (n_btns - 1) * 12.0 + 20.0) : (btn_y + btn_h + 20.0);
 
 	server->dialog_h = total_h;
 	server->dialog_btn_y = btn_y;
@@ -15142,6 +15150,14 @@ static void draw_dialog(struct zt_server *server) {
 			cairo_set_source_rgb(cr, ink, ink, ink);
 			cairo_stroke(cr);
 			draw_text(cr, server->dialog_btn2, FONT_REGULAR, 15.0, pad, btn_y + btn_h + 12.0, content_w, btn_h, true);
+
+			if (server->dialog_btn3[0]) {
+				/* Button 3 */
+				cairo_rectangle(cr, pad, btn_y + 2 * (btn_h + 12.0), content_w, btn_h);
+				cairo_set_source_rgb(cr, ink, ink, ink);
+				cairo_stroke(cr);
+				draw_text(cr, server->dialog_btn3, FONT_REGULAR, 15.0, pad, btn_y + 2 * (btn_h + 12.0), content_w, btn_h, true);
+			}
 		} else {
 			double btn_gap = 12.0;
 			double btn_w = (content_w - btn_gap) / 2.0;
@@ -15207,7 +15223,11 @@ static void dialog_handle_action(struct zt_server *server, const char *act) {
         auth_finish(server); return;
     }
 	wlr_log(WLR_INFO, "dialog: executing action '%s'", act);
-	if (strcmp(act, "reboot_recovery") == 0) {
+	if (strcmp(act, "poweroff") == 0) {
+		run_detached("/bin/sh", "-c", "sudo -n systemctl poweroff 2>/dev/null || systemctl poweroff 2>/dev/null", NULL);
+	} else if (strcmp(act, "reboot_now") == 0) {
+		run_detached("/bin/sh", "-c", "sudo -n systemctl reboot 2>/dev/null || systemctl reboot 2>/dev/null", NULL);
+	} else if (strcmp(act, "reboot_recovery") == 0) {
 		pipe_tell("/run/ztoscoru.ctl", "reboot_recovery\n");
 		run_detached("reboot", "recovery", NULL, NULL);
 		run_detached("systemctl", "reboot", NULL, NULL);
@@ -15233,6 +15253,8 @@ static void dialog_show(struct zt_server *server, const char *title, const char 
 	snprintf(server->dialog_act1, sizeof(server->dialog_act1), "%s", act1 ? act1 : "dismiss");
 	snprintf(server->dialog_btn2, sizeof(server->dialog_btn2), "%s", btn2 ? btn2 : "");
 	snprintf(server->dialog_act2, sizeof(server->dialog_act2), "%s", act2 ? act2 : "");
+	server->dialog_btn3[0] = 0;
+	server->dialog_act3[0] = 0;
 
 	if (server->width == 0) return;
 
@@ -15242,6 +15264,30 @@ static void dialog_show(struct zt_server *server, const char *title, const char 
 	animate(server, &server->dialog_y, 0.0f, 260, 0, false);
 	hap(server, HAP_TAP, HG_SYSTEM);
 	damage(server);
+}
+
+static int power_held_fired(void *data) {
+	struct zt_server *server = data;
+	if (!server->power_held || server->power_long) return 0;
+	server->power_long = true;
+	if (!server->screen_on || server->auth_active) return 0;
+	snprintf(server->dialog_title, sizeof(server->dialog_title), "Power");
+	snprintf(server->dialog_text, sizeof(server->dialog_text), "Choose an action.");
+	snprintf(server->dialog_btn1, sizeof(server->dialog_btn1), "power off");
+	snprintf(server->dialog_act1, sizeof(server->dialog_act1), "poweroff");
+	snprintf(server->dialog_btn2, sizeof(server->dialog_btn2), "reboot");
+	snprintf(server->dialog_act2, sizeof(server->dialog_act2), "reboot_now");
+	snprintf(server->dialog_btn3, sizeof(server->dialog_btn3), "reboot to recovery");
+	snprintf(server->dialog_act3, sizeof(server->dialog_act3), "reboot_recovery");
+	if (server->width > 0) {
+		draw_dialog(server);
+		server->dialog_open = true;
+		server->dialog_y = (float)-server->dialog_h;
+		animate(server, &server->dialog_y, 0.0f, 260, 0, false);
+		hap(server, HAP_HEAVY, HG_SYSTEM);
+		damage(server);
+	}
+	return 0;
 }
 
 #include "auth/prompt.c"
@@ -16684,6 +16730,14 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 								   dy <= server->dialog_btn_y + 2 * server->dialog_btn_h + 12.0) {
 							hap(server, HAP_TAP, HG_SYSTEM);
 							dialog_handle_action(server, server->dialog_act2);
+							dialog_close(server);
+							p->role = ROLE_NONE;
+							return;
+						} else if (server->dialog_btn3[0] &&
+								   dy >= server->dialog_btn_y + 2 * (server->dialog_btn_h + 12.0) &&
+								   dy <= server->dialog_btn_y + 2 * (server->dialog_btn_h + 12.0) + server->dialog_btn_h) {
+							hap(server, HAP_TAP, HG_SYSTEM);
+							dialog_handle_action(server, server->dialog_act3);
 							dialog_close(server);
 							p->role = ROLE_NONE;
 							return;
@@ -19573,15 +19627,29 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (event->keycode == KEY_POWER) {
-		/* the power key sleeps and wakes the screen, and goes no further */
+		/* Short press sleeps/wakes the screen; long press when awake opens the power menu. */
 		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-			/* blank at the ear: the screen goes off properly (the display
-			 * is already dark; screen_set does the rest) */
 			server->prox_blank = false;
 			server->prox_guard_until = 0;
-			screen_set(server, !server->screen_on);
-			if (server->screen_on) {
+			if (!server->screen_on) {
+				server->power_held = false;
+				server->power_long = false;
+				screen_set(server, true);
 				activity(server);
+			} else {
+				server->power_held = true;
+				server->power_long = false;
+				wl_event_source_timer_update(server->power_timer, 700);
+			}
+		} else if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED && server->power_held) {
+			wl_event_source_timer_update(server->power_timer, 0);
+			server->power_held = false;
+			if (!server->power_long) {
+				if (server->dialog_open && strcmp(server->dialog_act1, "poweroff") == 0) {
+					dialog_close(server);
+				} else {
+					screen_set(server, false);
+				}
 			}
 		}
 		return;
@@ -24935,6 +25003,7 @@ int main(int argc, char *argv[]) {
 
 	server.long_press_timer = wl_event_loop_add_timer(server.loop, long_press_fired, &server);
 	server.hwkey_timer = wl_event_loop_add_timer(server.loop, hwkey_held_fired, &server);
+	server.power_timer = wl_event_loop_add_timer(server.loop, power_held_fired, &server);
 	server.press_timer = wl_event_loop_add_timer(server.loop, press_fired, &server);
 	server.key_repeat_timer = wl_event_loop_add_timer(server.loop, key_repeat_fired, &server);
 	server.repeat_index = -1;
