@@ -1,13 +1,17 @@
 #!/bin/sh
 # Save what the Galaxy S8/S8+'s display shows right now as a PNG.
 #
-#   scripts/s8p-grab.sh <output.png> [host_or_user@host, default ztos@172.16.42.1]
+#   scripts/s8p-grab.sh [output.png] [host_or_user@host, default ztos@172.16.42.1]
 #
+# Saves to ~/Pictures/ztos-YYYYMMDD-HHMMSS.png by default when output.png is omitted.
 # Captures via grim on ztMETRO's Wayland display (base64-encoded so ssh-pw.py's
 # PTY does not corrupt PNG bytes), falling back to ffmpeg kmsgrab on card1.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OUT=${1:?output.png}
+DEFAULT_DIR="${HOME}/Pictures"
+[ -d "$DEFAULT_DIR" ] || DEFAULT_DIR="$HOME"
+OUT=${1:-"$DEFAULT_DIR/ztos-$(date +%Y%m%d-%H%M%S).png"}
+mkdir -p "$(dirname "$OUT")"
 TARGET=${2:-172.16.42.1}
 case "$TARGET" in
 	*@*) USER=${TARGET%%@*}; HOST=${TARGET#*@} ;;
