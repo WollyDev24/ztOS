@@ -1,0 +1,20 @@
+#!/bin/bash
+# Install Waydroid packages and fetch/configure the pinned Android 13 image on demand.
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+	exec sudo -n "$0" "$@" 2>/dev/null || exec sudo "$0" "$@"
+fi
+
+pkgs=(waydroid lxc python-gbinder nftables dnsmasq)
+missing=()
+for p in "${pkgs[@]}"; do
+	pacman -Qi "$p" >/dev/null 2>&1 || missing+=("$p")
+done
+
+if [ "${#missing[@]}" -gt 0 ]; then
+	pacman -S --needed --noconfirm "${missing[@]}"
+fi
+
+systemctl enable waydroid-container.service >/dev/null 2>&1 || true
+exec /usr/lib/ztos/ztos-waydroid-images

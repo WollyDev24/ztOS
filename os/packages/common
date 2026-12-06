@@ -77,13 +77,8 @@ nodejs
 npm
 gnome-terminal
 
-# Android apps: Waydroid (the GSI ships its recipe; ztos-waydroid-images fetches
-# and strips the pinned Android 13 image at first boot), with what its scripts use
-waydroid
-lxc
-python-gbinder
-nftables
-dnsmasq
+# Android apps: Waydroid is optional on-demand (sudo ztos-waydroid-install fetches
+# the packages and pinned Android 13 image). Keep the shared helpers here.
 python-dbus
 python-gobject
 curl

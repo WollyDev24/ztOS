@@ -9,6 +9,7 @@ namespace (mke2fs -d, mtools), so nothing is ever mounted for real.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import re
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,7 +48,7 @@ class Fail(Exception):
 
 @dataclass
 class Settings:
-    target: str = "qemu"            # qemu | dream2lte | fujitsu-tablet | gsi (the generic system alone, as a tarball)
+    target: str = "qemu"            # qemu | dreamlte | dream2lte | fujitsu-tablet | gsi (the generic system alone, as a tarball)
     user: str = "ztos"
     password: str = "ztos"
     hostname: str = "ztos"
@@ -79,8 +81,8 @@ def say(*words):
 
 # a target's device layer (devices/<dir>/: manifest, layer.sh, packages.txt);
 # the GSI has none (design/ztOSIAL.md)
-DEVICES = {"dream2lte": "samsung-dream2lte", "qemu": "qemu-virt",
-           "fujitsu-tablet": "fujitsu-arrows-tab"}
+DEVICES = {"dreamlte": "samsung-dreamlte", "dream2lte": "samsung-dream2lte",
+           "qemu": "qemu-virt", "fujitsu-tablet": "fujitsu-arrows-tab"}
 # each device's architecture (aarch64 when not named here)
 ARCHES = {"fujitsu-tablet": "x86_64"}
 # targets whose system is handed over as a tarball of the root (a PC's
@@ -231,7 +233,7 @@ rm -f "$R/etc/resolv.conf"; cp -L /etc/resolv.conf "$R/etc/resolv.conf"
 ch() { chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 "$@"; }
 P="pacman --disable-sandbox --noconfirm"
 
-if [ "$TARGET" = dream2lte ]; then
+if [ "$TARGET" = dream2lte ] || [ "$TARGET" = dreamlte ]; then
 	# the kernel is ztOS's own boot image there, never a package
 	sed -i 's/^#\?IgnorePkg *=.*/IgnorePkg   = linux-aarch64 linux-aarch64-headers/' "$R/etc/pacman.conf"
 fi
@@ -333,6 +335,7 @@ for f in install.sh strip-image.sh patch-vendor.sh patch-composer.py patch-init-
 	[ -e "$SRC/android/waydroid/$f" ] && cpin "$SRC/android/waydroid/$f" "$W/"
 done
 install -Dm755 "$SRC/android/waydroid/ztos-waydroid-images" "$R/usr/lib/ztos/ztos-waydroid-images"
+install -Dm755 "$SRC/android/waydroid/ztos-waydroid-install" "$R/usr/local/bin/ztos-waydroid-install"
 install -Dm644 "$SRC/android/waydroid/ztos-waydroid-images.service" \
 	"$R/usr/lib/systemd/system/ztos-waydroid-images.service"
 
@@ -408,7 +411,7 @@ step "turning on ztOS's services"
 # (zrnperfd: the CPU and GPU clocks from ztOSIAL's Perf1; without it the
 # GPU rests at its lowest step and ztMETRO lags)
 for u in greetd NetworkManager systemd-resolved sshd systemd-pstore ztos-pstore-keep ztoscoru ztos-update-check.timer \
-		ztos-iald zrnperfd waydroid-container ztos-waydroid-images; do
+		ztos-iald zrnperfd; do
 	ch systemctl enable "$u" > /dev/null 2>&1
 done
 for u in systemd-networkd getty@tty1; do
@@ -456,7 +459,7 @@ fi
 step "writing the system image"
 # Re-arm first boot even when building from a previously used root tree.
 # The image filesystem is smaller than the phone's USERDATA partition.
-if [ "$TARGET" = dream2lte ]; then
+if [ "$TARGET" = dream2lte ] || [ "$TARGET" = dreamlte ]; then
 	touch "$R/etc/zboot-firstboot"
 fi
 umount -l "$R/var/cache/pacman/pkg" 2>/dev/null || true
@@ -466,6 +469,10 @@ umount -l "$R" 2>/dev/null || true
 check_root_owned
 rm -f "$ROOTIMG"
 "$MKE2FS" -q -t ext4 -L "$LABEL" -m 1 -O ^orphan_file -d "$R" "$ROOTIMG" "${SIZE}G"
+if [ "$TARGET" = dream2lte ] || [ "$TARGET" = dreamlte ]; then
+	"$E2FSCK" -fy "$ROOTIMG" > /dev/null 2>&1 || true
+	"$RESIZE2FS" -M "$ROOTIMG" > /dev/null
+fi
 echo STAGE-OK
 '''
 
@@ -476,12 +483,15 @@ def run_stage(s: Settings, log: Path) -> None:
     stage_dir = s.dir / "stage"
     build_apps(stage_dir, s.machine)
     mke2fs = "/usr/bin/mke2fs" if Path("/usr/bin/mke2fs").exists() else "/usr/sbin/mke2fs"
+    e2fsck = "/usr/bin/e2fsck" if Path("/usr/bin/e2fsck").exists() else "/usr/sbin/e2fsck"
+    resize2fs = "/usr/bin/resize2fs" if Path("/usr/bin/resize2fs").exists() else "/usr/sbin/resize2fs"
     env = {
         "ROOTFS": str(s.dir / "root"), "SRC": str(ROOT), "STAGEDIR": str(stage_dir),
         "TARGET": s.target, "ARCH": s.machine, "TARBALL": str(s.tarball),
         "OUTPUT": "tar" if s.target in TAR_TARGETS else "ext4", "PACKAGES": " ".join(packages(s.target)), "USERNAME": s.user,
         "PASSWORD": s.password, "HOSTNAME": s.hostname, "TIMEZONE": s.timezone, "FRESH": "1" if s.fresh else "0",
         "ROOTIMG": str(s.dir / "root.img"), "SIZE": str(s.size_gb), "MKE2FS": mke2fs,
+        "E2FSCK": e2fsck, "RESIZE2FS": resize2fs,
         "LABEL": "ztos-root",
         "PKGCACHE": str(PKGCACHE),
         "DEVDIR": DEVICES.get(s.target, ""), "GSIVERSION": gsi_version(), "ZRNSDK": ZRN_SDK_COMMIT,
@@ -601,6 +611,129 @@ def make_qemu_disk(s: Settings) -> Path:
     return disk
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(4 * 1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def make_twrp_zip(s: Settings) -> Path:
+    """Package root.img (gzip-chunked) and optional boot.img into a TWRP flashable zip."""
+    rootimg = s.dir / "root.img"
+    bootimg = ROOT / "out" / f"ztos-{s.target}-boot.img"
+    zip_path = s.dir / f"ztos-{s.target}.zip"
+
+    say(f"packaging TWRP flashable zip ({zip_path.name})")
+    root_size = rootimg.stat().st_size
+    root_sha = _sha256_file(rootimg)
+
+    has_boot = bootimg.exists()
+    boot_size = bootimg.stat().st_size if has_boot else 0
+    boot_sha = _sha256_file(bootimg) if has_boot else ""
+
+    gz_tmp = s.dir / "root.img.gz"
+    gz_tmp.unlink(missing_ok=True)
+    with gz_tmp.open("wb") as out_f:
+        subprocess.run(["gzip", "-6", "-c", str(rootimg)], stdout=out_f, check=True)
+
+    chunk_max = 1024 * 1024 * 1024  # 1 GiB chunks avoid BusyBox unzip 2G/4G Zip64 limits
+    part_names = []
+    zip_path.unlink(missing_ok=True)
+    try:
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            with gz_tmp.open("rb") as gz_f:
+                idx = 0
+                while True:
+                    chunk_path = s.dir / f"root.img.gz.{idx:02d}"
+                    remaining = chunk_max
+                    wrote = 0
+                    with chunk_path.open("wb") as cf:
+                        while remaining > 0:
+                            buf = gz_f.read(min(4 * 1024 * 1024, remaining))
+                            if not buf:
+                                break
+                            cf.write(buf)
+                            wrote += len(buf)
+                            remaining -= len(buf)
+                    if wrote == 0:
+                        chunk_path.unlink(missing_ok=True)
+                        break
+                    name = chunk_path.name
+                    part_names.append(name)
+                    zf.write(chunk_path, arcname=name)
+                    chunk_path.unlink(missing_ok=True)
+                    idx += 1
+
+            if has_boot:
+                zf.write(bootimg, arcname="boot.img")
+
+            parts_str = " ".join(part_names)
+            boot_block = ""
+            if has_boot:
+                boot_block = f'''
+[ -e "$P/BOOT" ] || abort "BOOT partition not found under $P"
+ui "Flashing kernel to BOOT..."
+unzip -p "$ZIP" boot.img | dd of="$P/BOOT" bs=1048576 || abort "Failed writing BOOT"
+sync
+ui "Verifying BOOT..."
+ACTUAL_BOOT=$(head -c {boot_size} "$P/BOOT" | sha256sum | cut -d' ' -f1)
+[ "$ACTUAL_BOOT" = "{boot_sha}" ] || abort "BOOT checksum mismatch ($ACTUAL_BOOT)"
+'''
+            else:
+                boot_block = f'''
+ui "Note: boot.img not bundled; flash out/ztos-{s.target}-boot.img separately if needed."
+'''
+
+            updater = f'''#!/sbin/sh
+OUTFD="$2"
+ZIP="$3"
+
+ui() {{
+    printf 'ui_print %s\\nui_print\\n' "$1" >&"$OUTFD"
+}}
+abort() {{
+    ui "ERROR: $1"
+    exit 1
+}}
+
+ui "========================================"
+ui "  ztOS for {s.target} ({gsi_version()})"
+ui "========================================"
+
+P="/dev/block/platform/11120000.ufs/by-name"
+[ -d "$P" ] || P="/dev/block/by-name"
+[ -e "$P/USERDATA" ] || abort "USERDATA partition not found under $P"
+
+ui "Unmounting /data..."
+umount /data 2>/dev/null || true
+umount /sdcard 2>/dev/null || true
+
+ui "Flashing root filesystem to USERDATA..."
+(
+    for part in {parts_str}; do
+        unzip -p "$ZIP" "$part" || exit 1
+    done
+) | gzip -dc | dd of="$P/USERDATA" bs=4194304 || abort "Failed writing USERDATA"
+sync
+
+ui "Verifying USERDATA..."
+ACTUAL_ROOT=$(head -c {root_size} "$P/USERDATA" | sha256sum | cut -d' ' -f1)
+[ "$ACTUAL_ROOT" = "{root_sha}" ] || abort "USERDATA checksum mismatch ($ACTUAL_ROOT)"
+{boot_block}
+ui "Done! Reboot to system."
+exit 0
+'''
+            zi = zipfile.ZipInfo("META-INF/com/google/android/update-binary")
+            zi.external_attr = 0o755 << 16
+            zf.writestr(zi, updater)
+            zf.writestr("META-INF/com/google/android/updater-script", "#dummy\n")
+    finally:
+        gz_tmp.unlink(missing_ok=True)
+    return zip_path
+
+
 def output(s: Settings) -> Path:
     """What a build leaves: the GSI or a PC's root as a tarball, else root.img."""
     if s.target == "gsi":
@@ -635,5 +768,9 @@ def build(s: Settings) -> Path:
         say(f"ready: {disk} ({disk.stat().st_size // (1024 ** 3)} GB)")
         return disk
     image = s.dir / "root.img"
+    if s.target in ("dreamlte", "dream2lte"):
+        twrp_zip = make_twrp_zip(s)
+        say(f"ready: {twrp_zip} ({twrp_zip.stat().st_size // (1024 ** 2)} MB, flash in TWRP or adb sideload)")
+        return twrp_zip
     say(f"ready: {image} (the root filesystem, for USERDATA)")
     return image

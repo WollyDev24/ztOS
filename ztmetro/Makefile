@@ -19,7 +19,7 @@ $(info removed programs built for another machine, to build them here: $(FOREIGN
 endif
 
 all: auth/ztos-polkit-agent sounds/ztos-sounds ztmetro apps/ztapps settings/ztsettings devtest/zrndevtest devices/ztdevices perfd/zrnperfd touchkeyd/ztos-touchkeyd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd \
-	coru/ztoscoru notifyd/ztnotifyd phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles splash/ztos-splash \
+	coru/ztoscoru notifyd/ztnotifyd phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles gallery/ztgallery youtube/ztyoutube splash/ztos-splash \
 	store/ztstore power/ztpower camera/ztcamera sound/ztsound osial/ztosial \
 	passcoded/zrn-passcoded passcoded/zrn-passcode keyring/zrn-keyring
 
@@ -104,6 +104,18 @@ devices/ztdevices: devices/ztdevices.c $(CORE_DEPS)
 # File browser: the same ZrnMetroCore pages, tilt and turnstile transitions.
 files/ztfiles: files/ztfiles.c $(CORE_DEPS)
 	$(APP_BUILD) $(shell pkg-config --cflags gio-2.0) -o $@ files/ztfiles.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gio-2.0)
+
+# Photo gallery: grid + viewer, also registered as image/* handler for ztfiles.
+gallery/ztgallery: gallery/ztgallery.c $(CORE_DEPS)
+	$(APP_BUILD) $(shell pkg-config --cflags gdk-pixbuf-2.0 gio-2.0) -o $@ gallery/ztgallery.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gdk-pixbuf-2.0 gio-2.0) -lm
+
+# YouTube Metro client: InnerTube + TV code / browser cookie login + mpv playback.
+youtube/ztyoutube: youtube/ztyoutube.c $(CORE_DEPS)
+	$(APP_BUILD) $(shell pkg-config --cflags gdk-pixbuf-2.0) -o $@ youtube/ztyoutube.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gdk-pixbuf-2.0) -lm
+
+youtube/ztyoutube-login: youtube/ztyoutube-login.c browser/webview.c browser/webview.h browser/linux-dmabuf-v1-client-protocol.h browser/linux-dmabuf-v1-protocol.c $(CORE_DEPS)
+	$(APP_BUILD) -Ibrowser $(shell pkg-config --cflags $(BROWSER_PKGS)) -o $@ youtube/ztyoutube-login.c browser/webview.c browser/linux-dmabuf-v1-protocol.c $(CORE) $(APP_LIBS) \
+		$(shell pkg-config --libs $(BROWSER_PKGS))
 
 # OSIAL Management: ztOSIAL's interfaces, whether they answer, and the device's capabilities
 osial/ztosial: osial/ztosial.c $(CORE_DEPS)
@@ -250,6 +262,13 @@ install: check-arch
 	install -Dm755 files/ztfiles /usr/local/bin/ztfiles
 	install -Dm644 files/ztfiles.desktop /usr/local/share/applications/ztfiles.desktop
 	install -Dm644 files/ztfiles.svg /usr/local/share/icons/hicolor/scalable/apps/ztfiles.svg
+	install -Dm755 gallery/ztgallery /usr/local/bin/ztgallery
+	install -Dm644 gallery/ztgallery.desktop /usr/local/share/applications/ztgallery.desktop
+	install -Dm644 gallery/ztgallery.svg /usr/local/share/icons/hicolor/scalable/apps/ztgallery.svg
+	install -Dm755 youtube/ztyoutube /usr/local/bin/ztyoutube
+	install -Dm755 youtube/ztyoutube-backend /usr/local/libexec/ztyoutube-backend
+	install -Dm644 youtube/ztyoutube.desktop /usr/local/share/applications/ztyoutube.desktop
+	install -Dm644 youtube/ztyoutube.svg /usr/local/share/icons/hicolor/scalable/apps/ztyoutube.svg
 	install -Dm755 sound/ztsound /usr/local/bin/ztsound
 	install -Dm644 sound/ztsound.desktop /usr/local/share/applications/ztsound.desktop
 	install -Dm644 sound/ztsound.svg /usr/local/share/icons/hicolor/scalable/apps/ztsound.svg
@@ -317,7 +336,7 @@ install-desktop: $(DESKTOP)
 
 clean:
 	rm -f sound/ztsound osial/ztosial auth/ztos-polkit-agent sounds/ztos-sounds ztmetro apps/ztapps xdg-shell-protocol.h settings/ztsettings devtest/zrndevtest devices/ztdevices power/ztpower perfd/zrnperfd passcoded/zrn-passcoded passcoded/zrn-passcode touchkeyd/ztos-touchkeyd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd coru/ztoscoru notifyd/ztnotifyd splash/ztos-splash \
-		phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles store/ztstore camera/ztcamera core/viewporter-protocol.c core/viewporter-client-protocol.h \
+		phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles gallery/ztgallery youtube/ztyoutube youtube/ztyoutube-login store/ztstore camera/ztcamera core/viewporter-protocol.c core/viewporter-client-protocol.h \
 		core/xdg-shell-client-protocol.h core/xdg-shell-protocol.c
 
 # Uses a private Wayland seat; does not touch the running compositor or display.

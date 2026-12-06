@@ -2,7 +2,7 @@
 # Start Android at desktop login, wait briefly for readiness, then restore idle freeze.
 set -u
 marker=/run/ztos-waydroid-boot-ready
-rm -f "$marker"
+rm -f "$marker" 2>/dev/null || true
 
 if ! sudo -n /usr/local/libexec/ztos-waydroid-recover prepare; then
 	logger -t ztos-waydroid-boot 'container prepare failed; lazy launch remains available'
@@ -26,7 +26,7 @@ fi
 
 if timeout --signal=TERM --kill-after=2 45 \
 	 sudo -n /usr/local/libexec/ztos-waydroid-recover ready; then
-	install -m644 /dev/null "$marker"
+	[[ -e $marker ]] || install -m644 /dev/null "$marker"
 	if ! ztos-waydroid-power idle; then
 		logger -t ztos-waydroid-boot 'Android ready; idle freeze deferred to normal policy'
 	fi

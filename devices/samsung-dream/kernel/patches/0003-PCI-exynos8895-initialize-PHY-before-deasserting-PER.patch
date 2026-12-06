@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ztOS <ztos@localhost>
+Date: Sun, 6 Dec 2026 05:00:00 +0100
+Subject: [PATCH] PCI: exynos8895: initialize PHY before deasserting PERST#
+
+On Galaxy S8 (dreamlte) with the Murata BCM4361 module, deasserting
+PERST# before exynos8895_pcie_phy_init() resets the PHY and programs
+REFCLK_OUT causes the link to wedge in LTSSM POLL_CONFIG (-ETIMEDOUT).
+Initialize the PHY and REFCLK before deasserting PERST#.
+
+---
+diff --git a/drivers/pci/controller/dwc/pcie-exynos8895.c b/drivers/pci/controller/dwc/pcie-exynos8895.c
+index 43172b267..4c391353e 100644
+--- a/drivers/pci/controller/dwc/pcie-exynos8895.c
++++ b/drivers/pci/controller/dwc/pcie-exynos8895.c
+@@ -247,9 +247,6 @@ static int exynos8895_pcie_host_init(struct dw_pcie_rp *pp)
+ 	udelay(20);
+ 	writel(1, elbi + PCIE_SOFT_CORE_RESET);
+ 
+-	gpiod_set_value_cansleep(ep->perst, 0);
+-	usleep_range(18000, 20000);
+-
+ 	val = readl(elbi + PCIE_APP_REQ_EXIT_L1_MODE);
+ 	val |= APP_REQ_EXIT_L1_MODE | L1_REQ_NAK_CONTROL_MASTER;
+ 	writel(val, elbi + PCIE_APP_REQ_EXIT_L1_MODE);
+@@ -273,6 +270,9 @@ static int exynos8895_pcie_host_init(struct dw_pcie_rp *pp)
+ 
+ 	exynos8895_pcie_enable_irqs(ep);
+ 
++	gpiod_set_value_cansleep(ep->perst, 0);
++	usleep_range(18000, 20000);
++
+ 	return 0;
+ }
+ 

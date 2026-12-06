@@ -91,19 +91,32 @@ fi
 if dev=$(part VENDOR) && { mount -t ext4 -o ro,noload "$dev" "$W/vendor" 2>/dev/null ||
 			   mount -t erofs -o ro "$dev" "$W/vendor" 2>/dev/null ||
 			   mount -o ro "$dev" "$W/vendor" 2>/dev/null; }; then
-	# WiFi: the B0 firmware with the r02j NVRAM is what the SM-G955F's
-	# module takes; the _b2 firmware loads but never starts on it. Stock
-	# firmware keeps these in etc/wifi, custom ROMs often in firmware/.
-	copy "etc/wifi/bcmdhd_sta.bin_b0|firmware/bcmdhd_sta.bin_b0" brcm/brcmfmac4361-pcie.bin
-	copy "etc/wifi/nvram.txt_r02j_b0|firmware/nvram.txt_r02j_b0" brcm/brcmfmac4361-pcie.txt
-	copy "etc/wifi/bcmdhd_clm.blob|firmware/bcmdhd_clm.blob" brcm/brcmfmac4361-pcie.clm_blob
-
-	# Bluetooth patch file: semco or murata module, as EFS says
+	# Bluetooth & WiFi module: semco or murata, as EFS says
 	mod=semco
+	wifi_rev=""
 	if efs=$(part EFS) && mount -t ext4 -o ro,noload "$efs" "$W/efs" 2>/dev/null; then
-		grep -q '"WIFI":"murata' "$W/efs/FactoryApp/HwPartInform" 2>/dev/null && mod=murata
+		if grep -q '"WIFI":"murata' "$W/efs/FactoryApp/HwPartInform" 2>/dev/null; then
+			mod=murata
+			wifi_rev=$(sed -n 's/.*"WIFI":"murata_[^"]*\(r[0-9a-zA-Z]*\)[^"]*".*/\1/p' "$W/efs/FactoryApp/HwPartInform" 2>/dev/null | head -n1)
+		fi
 		umount "$W/efs"
 	fi
+
+	# WiFi: the B0 firmware with the board's NVRAM (murata vs semco).
+	# Stock firmware keeps these in etc/wifi, custom ROMs often in firmware/.
+	copy "etc/wifi/bcmdhd_sta.bin_b0|firmware/bcmdhd_sta.bin_b0" brcm/brcmfmac4361-pcie.bin
+	if [ "$mod" = murata ]; then
+		nvram_list=""
+		[ -n "$wifi_rev" ] && nvram_list="etc/wifi/nvram.txt_murata_${wifi_rev}_b0|firmware/nvram.txt_murata_${wifi_rev}_b0|"
+		nvram_list="${nvram_list}etc/wifi/nvram.txt_murata_r033_b0|firmware/nvram.txt_murata_r033_b0|etc/wifi/nvram.txt_mur_r033_1kl_b0|firmware/nvram.txt_mur_r033_1kl_b0|etc/wifi/nvram.txt_murata_r020_b0|firmware/nvram.txt_murata_r020_b0"
+	else
+		nvram_list="etc/wifi/nvram.txt_r02j_b0|firmware/nvram.txt_r02j_b0|etc/wifi/nvram.txt_r033_b0|firmware/nvram.txt_r033_b0|etc/wifi/nvram.txt_b0|firmware/nvram.txt_b0"
+	fi
+	for cand in "$W"/vendor/etc/wifi/nvram.txt* "$W"/vendor/firmware/nvram.txt*; do
+		[ -f "$cand" ] && nvram_list="$nvram_list|${cand#"$W/vendor/"}"
+	done
+	copy "$nvram_list" brcm/brcmfmac4361-pcie.txt
+	copy "etc/wifi/bcmdhd_clm.blob|firmware/bcmdhd_clm.blob" brcm/brcmfmac4361-pcie.clm_blob
 	copy firmware/bcm4361B0_$mod.hcd brcm/BCM4347B0.hcd
 
 	# the ABOX audio DSP (Calliope) and its parameter files

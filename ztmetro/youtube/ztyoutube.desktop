@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=YouTube
+Comment=Watch YouTube videos
+Exec=ztyoutube
+Terminal=false
+Type=Application
+Icon=ztyoutube
+Categories=AudioVideo;Video;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Gallery
+Comment=View photos and images
+Exec=ztgallery %F
+Terminal=false
+Type=Application
+Icon=ztgallery
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;image/tiff;image/svg+xml;image/x-portable-pixmap;image/x-portable-graymap;

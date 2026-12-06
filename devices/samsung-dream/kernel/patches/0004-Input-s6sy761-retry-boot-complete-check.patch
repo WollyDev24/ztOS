@@ -1,0 +1,184 @@
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 899c179fb..6bd8aa077 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -13,12 +13,17 @@
+ #include <linux/irq.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
++#include <linux/power_supply.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
+ 
+ /* commands */
+ #define S6SY761_SENSE_ON		0x10
+ #define S6SY761_SENSE_OFF		0x11
+ #define S6SY761_TOUCH_FUNCTION		0x30 /* R/W for get/set */
++#define S6SY761_SET_CHARGER_MODE	0x32
++#define S6SY761_CHARGER_MODE_NO		BIT(0)
++#define S6SY761_CHARGER_MODE_WIRE	BIT(1)
+ #define S6SY761_FIRMWARE_INTEGRITY	0x21
+ #define S6SY761_PANEL_INFO		0x23
+ #define S6SY761_DEVICE_ID		0x52
+@@ -103,6 +108,8 @@ struct s6sy761_data {
+ 	struct regulator_bulk_data regulators[2];
+ 	struct input_dev *input;
+ 	struct touchscreen_properties prop;
++	struct notifier_block psy_nb;
++	struct work_struct charger_work;
+ 
+ 	u8 data[S6SY761_EVENT_SIZE * S6SY761_EVENT_COUNT];
+ 
+@@ -110,6 +117,33 @@ struct s6sy761_data {
+ 	u8 tx_channel;
+ };
+ 
++static void s6sy761_charger_work(struct work_struct *work)
++{
++	struct s6sy761_data *sdata =
++		container_of(work, struct s6sy761_data, charger_work);
++	bool online = power_supply_is_system_supplied() > 0;
++	u8 mode = online ? S6SY761_CHARGER_MODE_WIRE : S6SY761_CHARGER_MODE_NO;
++	int ret;
++
++	ret = i2c_smbus_write_byte_data(sdata->client,
++					S6SY761_SET_CHARGER_MODE, mode);
++	if (ret < 0)
++		dev_dbg(&sdata->client->dev,
++			"failed to set charger mode 0x%02x: %d\n", mode, ret);
++}
++
++static int s6sy761_psy_notifier(struct notifier_block *nb,
++				unsigned long event, void *data)
++{
++	struct s6sy761_data *sdata =
++		container_of(nb, struct s6sy761_data, psy_nb);
++
++	if (event == PSY_EVENT_PROP_CHANGED)
++		schedule_work(&sdata->charger_work);
++
++	return NOTIFY_OK;
++}
++
+ /*
+  * We can't simply use i2c_smbus_read_i2c_block_data because we
+  * need to read more than 255 bytes
+@@ -157,6 +191,7 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
+ 	input_report_abs(sdata->input, ABS_MT_TOUCH_MINOR, minor);
+ 	input_report_abs(sdata->input, ABS_MT_PRESSURE, z);
+ 
++	input_mt_sync_frame(sdata->input);
+ 	input_sync(sdata->input);
+ }
+ 
+@@ -166,6 +201,7 @@ static void s6sy761_report_release(struct s6sy761_data *sdata,
+ 	input_mt_slot(sdata->input, tid);
+ 	input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
+ 
++	input_mt_sync_frame(sdata->input);
+ 	input_sync(sdata->input);
+ }
+ 
+@@ -180,6 +216,12 @@ static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
+ 	tid = ((event[0] & S6SY761_MASK_TID) >> 2) - 1;
+ 	touch_state = (event[0] & S6SY761_MASK_TOUCH_STATE) >> 6;
+ 
++	/* Ignore hover events (touch_type == 1) so they do not register as taps */
++	if (touch_state != S6SY761_TS_RELEASE &&
++	    ((((event[6] & S6SY761_MASK_TOUCH_TYPE) >> 4) |
++	      ((event[7] & S6SY761_MASK_TOUCH_TYPE) >> 6)) == 1))
++		return;
++
+ 	switch (touch_state) {
+ 
+ 	case S6SY761_TS_NONE:
+@@ -292,7 +334,7 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ {
+ 	u8 buffer[S6SY761_EVENT_SIZE];
+ 	u8 event;
+-	int ret;
++	int ret, retry;
+ 
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+ 				    sdata->regulators);
+@@ -302,20 +344,25 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 	msleep(140);
+ 
+ 	/* double check whether the touch is functional */
+-	ret = i2c_smbus_read_i2c_block_data(sdata->client,
+-					    S6SY761_READ_ONE_EVENT,
+-					    S6SY761_EVENT_SIZE,
+-					    buffer);
+-	if (ret < 0)
+-		return ret;
+-
+-	event = (buffer[0] >> 2) & 0xf;
+-
+-	if ((event != S6SY761_EVENT_INFO &&
+-	     event != S6SY761_EVENT_VENDOR_INFO) ||
+-	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
+-		return -ENODEV;
++	for (retry = 0; retry < 10; retry++) {
++		ret = i2c_smbus_read_i2c_block_data(sdata->client,
++						    S6SY761_READ_ONE_EVENT,
++						    S6SY761_EVENT_SIZE,
++						    buffer);
++		if (ret >= 0) {
++			event = (buffer[0] >> 2) & 0xf;
++			if ((event == S6SY761_EVENT_INFO ||
++			     event == S6SY761_EVENT_VENDOR_INFO) &&
++			    buffer[1] == S6SY761_INFO_BOOT_COMPLETE)
++				break;
++		}
++		ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
++		if (ret == S6SY761_BS_APPLICATION)
++			break;
++		msleep(30);
+ 	}
++	if (retry == 10)
++		return -ENODEV;
+ 
+ 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
+ 	if (ret < 0)
+@@ -332,6 +379,8 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 	if (ret)
+ 		return ret;
+ 
++	(void)i2c_smbus_write_byte(sdata->client, S6SY761_CLEAR_EVENT_STACK);
++
+ 	return 0;
+ }
+ 
+@@ -464,11 +513,23 @@ static int s6sy761_probe(struct i2c_client *client)
+ 
+ 	pm_runtime_enable(&client->dev);
+ 
++	INIT_WORK(&sdata->charger_work, s6sy761_charger_work);
++	sdata->psy_nb.notifier_call = s6sy761_psy_notifier;
++	err = power_supply_reg_notifier(&sdata->psy_nb);
++	if (err)
++		dev_warn(&client->dev, "failed to register psy notifier: %d\n", err);
++	else
++		schedule_work(&sdata->charger_work);
++
+ 	return 0;
+ }
+ 
+ static void s6sy761_remove(struct i2c_client *client)
+ {
++	struct s6sy761_data *sdata = i2c_get_clientdata(client);
++
++	power_supply_unreg_notifier(&sdata->psy_nb);
++	cancel_work_sync(&sdata->charger_work);
+ 	pm_runtime_disable(&client->dev);
+ }
+ 
+@@ -514,6 +575,8 @@ static int s6sy761_resume(struct device *dev)
+ 		return 0;
+ 
+ 	err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	if (!err)
++		schedule_work(&sdata->charger_work);
+ 
+ 	return err;
+ }

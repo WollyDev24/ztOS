@@ -1,11 +1,8 @@
-# ztOS's additions to the dream2lte kernel config, merged after
+# ztOS's additions to the dreamlte/dream2lte kernel config, merged after
 # dream2lte-mainline's config/dream2lte.fragment by build-boot.sh.
 # The GSI's kernel contract (ial/gsi.json "kernel_contract") is checked
 # against the result; keep the two in step.
-
-# module directory /usr/lib/modules/<version>-ztos-dream2lte
-CONFIG_LOCALVERSION="-ztos-dream2lte"
-# CONFIG_LOCALVERSION_AUTO is not set
+# CONFIG_LOCALVERSION is set per device in build-boot.sh (local.fragment).
 
 # ---- hard: systemd, logind, the session, ztos-memory-policy ----------------
 CONFIG_CGROUPS=y
@@ -68,6 +65,9 @@ CONFIG_PSTORE_CONSOLE=y
 CONFIG_INPUT_MAX77865_PMIC=m
 CONFIG_PWM_SAMSUNG=y
 CONFIG_LEDS_TRIGGER_TIMER=y
+
+# ---- Galaxy S8 (dreamlte) touchscreen (Samsung S6SY761 at 0x48) -------------
+CONFIG_TOUCHSCREEN_S6SY761=y
 
 # ---- pacman's download sandbox (the App Store installs through pacman) -------
 # Without Landlock pacman 7 refuses to download: "restricting filesystem access

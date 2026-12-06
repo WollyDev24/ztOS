@@ -112,6 +112,9 @@ void webview_hide(struct webview *wv);
  * is Wayland-only and would otherwise never service the engine. */
 void webview_pump(void);
 
+void webview_export_cookies(struct webview *wv, const char *url, const char *dest_path,
+	void (*done)(bool ok, void *user), void *user);
+
 void webview_destroy(struct webview *wv);
 
 #endif

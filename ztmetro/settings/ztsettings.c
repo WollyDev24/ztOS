@@ -3282,6 +3282,7 @@ static double draw_about(cairo_t *cr) {
 		snprintf(value, sizeof(value), "%ld hours, %ld mins", up / 3600, (up % 3600) / 60);
 		y = about_row(cr, y, "Uptime", value, NULL);
 	}
+	y = about_row(cr, y, "Maintainer", "wollydev24", NULL);
 
 	double start_y = y;
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);

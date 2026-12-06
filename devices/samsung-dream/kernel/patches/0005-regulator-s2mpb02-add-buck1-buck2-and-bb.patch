@@ -1,0 +1,202 @@
+diff --git a/drivers/regulator/s2mpb02-regulator.c b/drivers/regulator/s2mpb02-regulator.c
+index 476f5569c..f300ff4e7 100644
+--- a/drivers/regulator/s2mpb02-regulator.c
++++ b/drivers/regulator/s2mpb02-regulator.c
+@@ -9,7 +9,9 @@
+  * Register layout from the Samsung vendor kernel (s2mpb02-private.h).
+  */
+ 
++#include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/leds.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/regmap.h>
+@@ -17,9 +19,30 @@
+ #include <linux/regulator/of_regulator.h>
+ 
+ #define S2MPB02_REG_ID			0x00
++#define S2MPB02_REG_B1CTRL1		0x0b
++#define S2MPB02_REG_B1CTRL2		0x0c
++#define S2MPB02_REG_B2CTRL1		0x0d
++#define S2MPB02_REG_B2CTRL2		0x0e
++#define S2MPB02_REG_BB1CTRL1		0x0f
++#define S2MPB02_REG_BB1CTRL2		0x10
++#define S2MPB02_REG_FLED_CTRL1		0x11
++#define S2MPB02_REG_FLED_CUR1		0x13
+ #define S2MPB02_REG_L1CTRL		0x1e	/* LDOn: 0x1d + n */
+ #define S2MPB02_REG_MAX			0x4f
+ 
++#define S2MPB02_FLED_ENABLE_MODE_MASK	0xc0
++#define S2MPB02_FLED_TORCH_ON		0xc0
++#define S2MPB02_FLED_LV_EN_MASK		BIT(3)
++#define S2MPB02_FLED_TORCH_CUR_MASK	0x0f
++
++#define S2MPB02_BUCK_VSEL_MASK		0xff
++#define S2MPB02_BUCK_ENABLE_MASK	0xc0
++#define S2MPB02_BUCK_MIN_UV		400000
++#define S2MPB02_BUCK_STEP_UV		6250
++#define S2MPB02_BB_MIN_UV		2600000
++#define S2MPB02_BB_STEP_UV		12500
++#define S2MPB02_BUCK_ENABLE_TIME_US	180
++
+ #define S2MPB02_LDO_VSEL_MASK		0x7f
+ #define S2MPB02_LDO_ENABLE_MASK		BIT(7)
+ #define S2MPB02_LDO_MIN_UV		600000
+@@ -79,12 +102,120 @@ static const struct regulator_desc s2mpb02_ldos[S2MPB02_NUM_LDOS] = {
+ 	S2MPB02_LDO(18, S2MPB02_LDO_STEP2_UV),
+ };
+ 
++static const struct regulator_desc s2mpb02_bucks[] = {
++	{
++		.name		= "buck1",
++		.of_match	= of_match_ptr("buck1"),
++		.regulators_node = of_match_ptr("regulators"),
++		.id		= S2MPB02_NUM_LDOS,
++		.ops		= &s2mpb02_ldo_ops,
++		.type		= REGULATOR_VOLTAGE,
++		.owner		= THIS_MODULE,
++		.min_uV		= S2MPB02_BUCK_MIN_UV,
++		.uV_step	= S2MPB02_BUCK_STEP_UV,
++		.n_voltages	= S2MPB02_BUCK_VSEL_MASK + 1,
++		.vsel_reg	= S2MPB02_REG_B1CTRL2,
++		.vsel_mask	= S2MPB02_BUCK_VSEL_MASK,
++		.enable_reg	= S2MPB02_REG_B1CTRL1,
++		.enable_mask	= S2MPB02_BUCK_ENABLE_MASK,
++		.enable_val	= S2MPB02_BUCK_ENABLE_MASK,
++		.enable_time	= S2MPB02_BUCK_ENABLE_TIME_US,
++		.ramp_delay	= 12000,
++	},
++	{
++		.name		= "buck2",
++		.of_match	= of_match_ptr("buck2"),
++		.regulators_node = of_match_ptr("regulators"),
++		.id		= S2MPB02_NUM_LDOS + 1,
++		.ops		= &s2mpb02_ldo_ops,
++		.type		= REGULATOR_VOLTAGE,
++		.owner		= THIS_MODULE,
++		.min_uV		= S2MPB02_BUCK_MIN_UV,
++		.uV_step	= S2MPB02_BUCK_STEP_UV,
++		.n_voltages	= S2MPB02_BUCK_VSEL_MASK + 1,
++		.vsel_reg	= S2MPB02_REG_B2CTRL2,
++		.vsel_mask	= S2MPB02_BUCK_VSEL_MASK,
++		.enable_reg	= S2MPB02_REG_B2CTRL1,
++		.enable_mask	= S2MPB02_BUCK_ENABLE_MASK,
++		.enable_val	= S2MPB02_BUCK_ENABLE_MASK,
++		.enable_time	= S2MPB02_BUCK_ENABLE_TIME_US,
++		.ramp_delay	= 12000,
++	},
++	{
++		.name		= "bb",
++		.of_match	= of_match_ptr("bb"),
++		.regulators_node = of_match_ptr("regulators"),
++		.id		= S2MPB02_NUM_LDOS + 2,
++		.ops		= &s2mpb02_ldo_ops,
++		.type		= REGULATOR_VOLTAGE,
++		.owner		= THIS_MODULE,
++		.min_uV		= S2MPB02_BB_MIN_UV,
++		.uV_step	= S2MPB02_BB_STEP_UV,
++		.n_voltages	= S2MPB02_BUCK_VSEL_MASK + 1,
++		.vsel_reg	= S2MPB02_REG_BB1CTRL2,
++		.vsel_mask	= S2MPB02_BUCK_VSEL_MASK,
++		.enable_reg	= S2MPB02_REG_BB1CTRL1,
++		.enable_mask	= S2MPB02_BUCK_ENABLE_MASK,
++		.enable_val	= S2MPB02_BUCK_ENABLE_MASK,
++		.enable_time	= S2MPB02_BUCK_ENABLE_TIME_US,
++		.ramp_delay	= 12000,
++	},
++};
++
+ static const struct regmap_config s2mpb02_regmap_config = {
+ 	.reg_bits = 8,
+ 	.val_bits = 8,
+ 	.max_register = S2MPB02_REG_MAX,
+ };
+ 
++struct s2mpb02_torch {
++	struct led_classdev cdev;
++	struct regmap *regmap;
++	struct gpio_desc *torch_gpio;
++	struct gpio_desc *flash_gpio;
++};
++
++static int s2mpb02_torch_set(struct led_classdev *cdev, enum led_brightness val)
++{
++	struct s2mpb02_torch *torch = container_of(cdev, struct s2mpb02_torch, cdev);
++	int ret;
++
++	if (val == LED_OFF) {
++		if (torch->flash_gpio)
++			gpiod_set_value_cansleep(torch->flash_gpio, 0);
++		if (torch->torch_gpio)
++			gpiod_set_value_cansleep(torch->torch_gpio, 0);
++		ret = regmap_update_bits(torch->regmap, S2MPB02_REG_FLED_CTRL1,
++					 S2MPB02_FLED_ENABLE_MODE_MASK, 0);
++		if (ret)
++			return ret;
++		return regmap_update_bits(torch->regmap, S2MPB02_REG_FLED_CUR1,
++					  S2MPB02_FLED_TORCH_CUR_MASK, 0);
++	}
++
++	ret = regmap_update_bits(torch->regmap, S2MPB02_REG_FLED_CUR1,
++				 S2MPB02_FLED_TORCH_CUR_MASK,
++				 min_t(unsigned int, val, 15));
++	if (ret)
++		return ret;
++
++	if (torch->torch_gpio) {
++		ret = regmap_update_bits(torch->regmap, S2MPB02_REG_FLED_CTRL1,
++					 S2MPB02_FLED_ENABLE_MODE_MASK | S2MPB02_FLED_LV_EN_MASK,
++					 0);
++		if (ret)
++			return ret;
++		if (torch->flash_gpio)
++			gpiod_set_value_cansleep(torch->flash_gpio, 0);
++		gpiod_set_value_cansleep(torch->torch_gpio, 1);
++		return 0;
++	}
++
++	return regmap_update_bits(torch->regmap, S2MPB02_REG_FLED_CTRL1,
++				  S2MPB02_FLED_ENABLE_MODE_MASK | S2MPB02_FLED_LV_EN_MASK,
++				  S2MPB02_FLED_TORCH_ON);
++}
++
+ static int s2mpb02_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -114,6 +245,35 @@ static int s2mpb02_probe(struct i2c_client *client)
+ 					     s2mpb02_ldos[i].name);
+ 	}
+ 
++	struct s2mpb02_torch *torch;
++
++	for (i = 0; i < ARRAY_SIZE(s2mpb02_bucks); i++) {
++		rdev = devm_regulator_register(dev, &s2mpb02_bucks[i], &config);
++		if (IS_ERR(rdev))
++			return dev_err_probe(dev, PTR_ERR(rdev),
++					     "failed to register %s\n",
++					     s2mpb02_bucks[i].name);
++	}
++
++	torch = devm_kzalloc(dev, sizeof(*torch), GFP_KERNEL);
++	if (!torch)
++		return -ENOMEM;
++	torch->regmap = regmap;
++	torch->torch_gpio = devm_gpiod_get_optional(dev, "torch", GPIOD_OUT_LOW);
++	if (IS_ERR(torch->torch_gpio))
++		return dev_err_probe(dev, PTR_ERR(torch->torch_gpio),
++				     "failed to get torch gpio\n");
++	torch->flash_gpio = devm_gpiod_get_optional(dev, "flash", GPIOD_OUT_LOW);
++	if (IS_ERR(torch->flash_gpio))
++		return dev_err_probe(dev, PTR_ERR(torch->flash_gpio),
++				     "failed to get flash gpio\n");
++	torch->cdev.name = "white:torch";
++	torch->cdev.max_brightness = 15;
++	torch->cdev.brightness_set_blocking = s2mpb02_torch_set;
++	ret = devm_led_classdev_register(dev, &torch->cdev);
++	if (ret)
++		dev_warn(dev, "failed to register white:torch LED: %d\n", ret);
++
+ 	return 0;
+ }
+ 

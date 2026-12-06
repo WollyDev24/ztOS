@@ -2002,3 +2002,62 @@ void webview_destroy(struct webview *wv) {
 	if (wv->frame) cairo_surface_destroy(wv->frame);
 	webview_unref(wv);
 }
+
+struct cookie_export_ctx {
+	char *dest;
+	void (*done)(bool ok, void *user);
+	void *user;
+};
+
+static void on_cookies_ready(GObject *src, GAsyncResult *res, gpointer data) {
+	struct cookie_export_ctx *ctx = data;
+	GError *err = NULL;
+	GList *cookies = webkit_cookie_manager_get_cookies_finish(WEBKIT_COOKIE_MANAGER(src), res, &err);
+	bool ok = false;
+	if (!err && cookies) {
+		FILE *f = fopen(ctx->dest, "w");
+		if (f) {
+			fprintf(f, "# Netscape HTTP Cookie File\n");
+			bool has_sapisid = false;
+			for (GList *it = cookies; it; it = it->next) {
+				SoupCookie *c = it->data;
+				const char *dom = soup_cookie_get_domain(c);
+				const char *path = soup_cookie_get_path(c);
+				const char *name = soup_cookie_get_name(c);
+				const char *val = soup_cookie_get_value(c);
+				GDateTime *exp = soup_cookie_get_expires(c);
+				gint64 exp_ts = exp ? g_date_time_to_unix(exp) : 0;
+				if (!dom || !name || !val) continue;
+				if (strcmp(name, "SAPISID") == 0 || strcmp(name, "__Secure-3PAPISID") == 0) {
+					has_sapisid = true;
+				}
+				fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\n",
+					dom, dom[0] == '.' ? "TRUE" : "FALSE",
+					path ? path : "/",
+					soup_cookie_get_secure(c) ? "TRUE" : "FALSE",
+					(long long)exp_ts, name, val);
+			}
+			fclose(f);
+			ok = has_sapisid;
+		}
+		g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+	}
+	if (err) g_error_free(err);
+	if (ctx->done) ctx->done(ok, ctx->user);
+	g_free(ctx->dest);
+	g_free(ctx);
+}
+
+void webview_export_cookies(struct webview *wv, const char *url, const char *dest_path,
+		void (*done)(bool ok, void *user), void *user) {
+	if (!wv || !wv->session || !url || !dest_path) {
+		if (done) done(false, user);
+		return;
+	}
+	WebKitCookieManager *cm = webkit_network_session_get_cookie_manager(wv->session);
+	struct cookie_export_ctx *ctx = g_new0(struct cookie_export_ctx, 1);
+	ctx->dest = g_strdup(dest_path);
+	ctx->done = done;
+	ctx->user = user;
+	webkit_cookie_manager_get_cookies(cm, url, NULL, on_cookies_ready, ctx);
+}

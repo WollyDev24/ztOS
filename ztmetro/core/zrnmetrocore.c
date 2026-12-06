@@ -2517,6 +2517,7 @@ static bool bg_finish(void) {
 
 static void gpu_prepare_destination(int target) {
 	if (zmc.anim_prepared) {
+		if (bg.busy) bg_finish();
 		zmc.anim_prepared = false;
 		zmc.anim_target_pending = false;
 		back_page = -1;
@@ -2529,6 +2530,10 @@ static void gpu_prepare_destination(int target) {
 		bg_finish();
 		zmc.page = target;
 	} else {
+		if (bg.busy) {
+			previous = bg.previous;
+			bg_finish();
+		}
 		/* An unscrolled outgoing page can keep its texture without a snapshot
 		 * copy. Give the destination a separate image before drawing into it. */
 		if (zmc.anim_from_surface == zmc.cache) {
@@ -2848,6 +2853,9 @@ static void begin_animation(bool have_from, bool have_to, int target, double tap
 }
 
 static void begin_animation_(bool have_from, bool have_to, int target, double tapped, uint32_t requested_start) {
+	if (bg.busy) {
+		bg_finish();
+	}
 	zmc.anim_from = zmc.page;
 	zmc.anim_to = target;
 	zmc.anim_from_surface = zmc.anim_to_surface = NULL;
@@ -3858,6 +3866,7 @@ static bool zmc_apply_resize(void) {
 	 * it at the next frame, the page drawn at the new size); a destination not
 	 * drawn yet is not drawn at the old one */
 	if (zmc.anim_active) {
+		if (bg.busy) bg_finish();
 		zmc.anim_target_pending = false;
 		zmc.anim_prepared = false;
 		zmc.anim_cache_ready = false;
@@ -5115,6 +5124,9 @@ int zmc_run(const struct zmc_app *app, int first_page) {
 		int map[MAX_SOURCES + 2], n = 0;
 		fds[n] = (struct pollfd){ wl_display_get_fd(zmc.display), POLLIN, 0 };
 		map[n++] = -1;
+		if (bg.busy && !zmc.anim_active && !zmc.anim_target_pending) {
+			bg_finish();
+		}
 		if (timer_fd >= 0 && timer_tick && !bg.busy) {
 			fds[n] = (struct pollfd){ timer_fd, POLLIN, 0 };
 			map[n++] = -2;

@@ -10,6 +10,7 @@ dist/
 # bring-up recordings, screenshots and logs (see archive/MANIFEST.txt)
 archive/
 third_party/vendor-kernel/
+third_party/dream2lte-mainline/
 
 # Compiler output
 *.o
@@ -50,6 +51,11 @@ ztmetro/auth/ztos-polkit-agent
 ztmetro/sounds/ztos-sounds
 ztmetro/devices/ztdevices
 ztmetro/browser/superscan
+ztmetro/browser/*-protocol.c
+ztmetro/browser/*-client-protocol.h
+ztmetro/gallery/ztgallery
+ztmetro/youtube/ztyoutube
+ztmetro/youtube/ztyoutube-login
 
 # Windows Phone UI sounds (from the OS Sound Kit): Microsoft's audio, not ours to
 # redistribute; copied onto the phone locally, kept out of the public repository

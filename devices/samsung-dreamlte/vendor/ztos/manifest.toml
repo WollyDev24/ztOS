@@ -1,0 +1,66 @@
+# ztOSIAL manifest: Samsung Galaxy S8 (SM-G950F, dreamlte), Exynos 8895.
+# The GSI's ztos-iald serves each interface from the backend named here; see
+# design/ztOSIAL.md.
+#
+# The kernel is mainline (7.3/7.4) with the dream2lte-mainline patches
+# (https://github.com/proshiv85-byte/dream2lte-mainline) plus the dreamlte
+# device tree, which expose standard Linux nodes for most of this phone, so
+# the generic backends do the work.
+
+[device]
+codename = "samsung-dreamlte"
+name = "Samsung Galaxy S8"
+soc = "Samsung Exynos 8895"
+gpu = "ARM Mali-G71 MP20"
+form_factor = "phone"
+# 1440x2960 at 570 ppi (5.8")
+scale = 2.5
+
+[gsi]
+min = "0.2.3"
+
+[ial.Power1]
+backend = "generic"
+charger = "/sys/class/power_supply/max77865-charger"
+current_sign = 1
+current_node = "/sys/class/power_supply/max170xx_battery/current_now"
+
+[ial.Perf1]
+backend = "generic"
+gpu_devfreq = "/sys/class/devfreq/13900000.gpu"
+thermal_unit = "millicelsius"
+thermal_marks = [70, 76, 82]
+hotplug = false
+keep_online = [0]
+
+[ial.Display1]
+backend = "generic"
+node = "/sys/class/backlight/panel"
+
+[ial.Sleep1]
+backend = "generic"
+
+# ---- optional interfaces: nothing to serve yet -------------------------------
+
+[ial.Sensors1]
+backend = "none"
+
+[ial.Accel1]
+backend = "generic"
+
+[ial.Haptics1]
+backend = "generic"
+device = "max77865-haptic"
+
+[ial.Lights1]
+backend = "generic"
+rgb = ["red:status", "green:status", "blue:status"]
+
+[ial.Modem1]
+backend = "none"
+
+[ial.CallAudio1]
+backend = "none"
+
+[ial.AudioDevice1]
+backend = "generic"

@@ -1590,7 +1590,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		}
 		double py = y - cy;
 		boost(1500);
-		if (!S.snap && !S.pulling && S.webkit && fabs(py - S.down_y) > 8 && webview_snap_ready(view)) {
+		if (!S.snap && !S.pulling && S.webkit && fabs(py - S.down_y) > 18 && webview_snap_ready(view)) {
 			/* a drag: from here the picture moves, not WebKit */
 			webview_touch_cancel(view);
 			S.webkit = false;
@@ -1602,7 +1602,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 				zmc_on_frame(frame_step);
 			}
 		}
-		if (!S.snap && !S.pan && !S.pulling && S.webkit && fabs(py - S.down_y) > 8) {
+		if (!S.snap && !S.pan && !S.pulling && S.webkit && fabs(py - S.down_y) > 18) {
 			double at = webview_scroll_y(view), max = webview_scroll_max(view);
 			bool pull = (py > S.down_y && at <= 0.5) || (py < S.down_y && at >= max - 0.5);
 			if (!pull) {

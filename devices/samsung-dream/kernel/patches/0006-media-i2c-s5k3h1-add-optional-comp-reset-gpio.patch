@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ztOS <ztos@localhost>
+Date: Sun, 6 Dec 2026 14:30:00 +0100
+Subject: [PATCH] media: i2c: s5k3h1: add optional comp-reset-gpios for 73C3 companion
+
+---
+diff --git a/drivers/media/i2c/s5k3h1.c b/drivers/media/i2c/s5k3h1.c
+index 9d1a92b33..82d678a89 100644
+--- a/drivers/media/i2c/s5k3h1.c
++++ b/drivers/media/i2c/s5k3h1.c
+@@ -97,6 +97,7 @@ struct s5k3h1 {
+ 	struct regmap *regmap;
+ 	struct clk *mclk;
+ 	struct gpio_desc *reset_gpio;
++	struct gpio_desc *comp_reset_gpio;
+ 	struct regulator_bulk_data supplies[S5K3H1_NUM_SUPPLIES];
+ 
+ 	struct v4l2_subdev sd;
+@@ -698,9 +699,18 @@ static int s5k3h1_identify(struct s5k3h1 *s5k3h1)
+ 	cci_read(s5k3h1->regmap, S5K3H1_REG_REVISION, &rev, &ret);
+ 	cci_read(s5k3h1->regmap, S5K3H1_REG_AGAIN_MIN, &min, &ret);
+ 	cci_read(s5k3h1->regmap, S5K3H1_REG_AGAIN_MAX, &max, &ret);
+-	if (ret)
++	if (ret) {
++		struct i2c_client *c = to_i2c_client(s5k3h1->dev);
++		int a;
++		for (a = 0x08; a < 0x78; a++) {
++			u8 buf = 0;
++			struct i2c_msg m = { .addr = a, .flags = I2C_M_RD, .len = 1, .buf = &buf };
++			if (i2c_transfer(c->adapter, &m, 1) == 1)
++				dev_info(s5k3h1->dev, "i2c-3 ACK at 0x%02x\n", a);
++		}
+ 		return dev_err_probe(s5k3h1->dev, ret,
+ 				     "failed to read the chip ID\n");
++	}
+ 
+ 	dev_info(s5k3h1->dev, "chip id 0x%04llx rev 0x%02llx, again %llu..%llu\n",
+ 		 id, rev, min, max);
+@@ -764,20 +774,21 @@ static int s5k3h1_power_on(struct device *dev)
+ 		if (ret)
+ 			goto disable_supplies;
+ 	}
+-	usleep_range(1000, 1500);
+-
+-	gpiod_set_value_cansleep(s5k3h1->reset_gpio, 0);
++	usleep_range(2000, 3000);
+ 
+ 	ret = clk_prepare_enable(s5k3h1->mclk);
+ 	if (ret)
+-		goto assert_reset;
++		goto disable_supplies;
+ 
+-	usleep_range(9000, 10000);
++	usleep_range(1000, 1500);
++	gpiod_set_value_cansleep(s5k3h1->reset_gpio, 0);
++	if (s5k3h1->comp_reset_gpio)
++		gpiod_set_value_cansleep(s5k3h1->comp_reset_gpio, 0);
++
++	usleep_range(10000, 12000);
+ 
+ 	return 0;
+ 
+-assert_reset:
+-	gpiod_set_value_cansleep(s5k3h1->reset_gpio, 1);
+ disable_supplies:
+ 	while (--i >= 0)
+ 		regulator_disable(s5k3h1->supplies[i].consumer);
+@@ -791,6 +802,8 @@ static int s5k3h1_power_off(struct device *dev)
+ 	int i;
+ 
+ 	clk_disable_unprepare(s5k3h1->mclk);
++	if (s5k3h1->comp_reset_gpio)
++		gpiod_set_value_cansleep(s5k3h1->comp_reset_gpio, 1);
+ 	gpiod_set_value_cansleep(s5k3h1->reset_gpio, 1);
+ 
+ 	for (i = S5K3H1_NUM_SUPPLIES - 1; i >= 0; i--)
+@@ -840,6 +853,14 @@ static int s5k3h1_probe(struct i2c_client *client)
+ 		return dev_err_probe(s5k3h1->dev, PTR_ERR(s5k3h1->reset_gpio),
+ 				     "cannot get reset GPIO\n");
+ 
++	s5k3h1->comp_reset_gpio = devm_gpiod_get_optional(s5k3h1->dev,
++							  "comp-reset",
++							  GPIOD_OUT_HIGH);
++	if (IS_ERR(s5k3h1->comp_reset_gpio))
++		return dev_err_probe(s5k3h1->dev,
++				     PTR_ERR(s5k3h1->comp_reset_gpio),
++				     "cannot get comp-reset GPIO\n");
++
+ 	for (i = 0; i < S5K3H1_NUM_SUPPLIES; i++)
+ 		s5k3h1->supplies[i].supply = s5k3h1_supply_names[i];
+ 
