@@ -1128,7 +1128,7 @@ static void overlay(int page) {
 	if ((uflags & MPV_RENDER_UPDATE_FRAME) || mpv_need_render || fw != mpv_fbo_w || fh != mpv_fbo_h) {
 		mpv_ensure_fbo(fw, fh);
 		mpv_opengl_fbo fbo = { .fbo = (int)mpv_fbo, .w = mpv_fbo_w, .h = mpv_fbo_h, .internal_format = GL_RGBA };
-		int flip_y = 1;
+		int flip_y = 0;
 		int no_block = 0;
 		mpv_render_param rparams[] = {
 			{ MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
