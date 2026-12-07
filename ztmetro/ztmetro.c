@@ -1216,6 +1216,13 @@ struct zt_server {
 	bool power_held;
 	bool power_long;
 	struct wl_event_source *power_timer;
+	char action_btn[24];
+	char action_btn_cmd[256];
+	char action_btn_hold[24];
+	char action_btn_hold_cmd[256];
+	bool action_btn_held;
+	bool action_btn_long;
+	struct wl_event_source *action_btn_timer;
 
 	/* on-screen keyboard */
 	struct wlr_keyboard vkbd;
@@ -4948,6 +4955,14 @@ static void load_config(struct zt_server *server) {
 		} else if (strcmp(key, "rotation_lock") == 0) {
 			/* the ROTATION LOCK quick action: upright whatever the sensor says */
 			server->rotation_lock = strcmp(value, "on") == 0 || strcmp(value, "1") == 0;
+		} else if (strcmp(key, "action_btn") == 0) {
+			snprintf(server->action_btn, sizeof(server->action_btn), "%s", value);
+		} else if (strcmp(key, "action_btn_cmd") == 0) {
+			snprintf(server->action_btn_cmd, sizeof(server->action_btn_cmd), "%s", value);
+		} else if (strcmp(key, "action_btn_hold") == 0) {
+			snprintf(server->action_btn_hold, sizeof(server->action_btn_hold), "%s", value);
+		} else if (strcmp(key, "action_btn_hold_cmd") == 0) {
+			snprintf(server->action_btn_hold_cmd, sizeof(server->action_btn_hold_cmd), "%s", value);
 		} else if (strcmp(key, "lock") == 0) {
 			server->lock_enabled = strcmp(value, "off") != 0;
 		} else if (strcmp(key, "wifi_suspend") == 0) {
@@ -19521,6 +19536,49 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 
 /* The nav button a phone's own key stands for: Samsung's are, from the left,
  * recents (Hyperscan here), home (Start) and back. -1: not one of them. */
+static void run_action_button(struct zt_server *server, const char *act, const char *cmd) {
+	if (!act || !act[0] || strcmp(act, "none") == 0) return;
+	bool locked = server->locked || server->auth_active;
+	if (locked && strcmp(act, "flashlight") != 0 && strcmp(act, "camera") != 0 && strcmp(act, "lock") != 0) {
+		return;
+	}
+	wlr_log(WLR_INFO, "action_btn: %s", act);
+	if (strcmp(act, "panel") == 0) {
+		shade_set_open(server, !server->shade_open);
+	} else if (strcmp(act, "flashlight") == 0) {
+		FILE *f = fopen(TORCH_PATH, "w");
+		if (f) {
+			hap(server, HAP_TAP, HG_SYSTEM);
+			server->shade_torch = !server->shade_torch;
+			fprintf(f, "%d\n", server->shade_torch ? TORCH_LEVEL : 0);
+			fclose(f);
+			draw_shade(server);
+			damage(server);
+		}
+	} else if (strcmp(act, "camera") == 0) {
+		run_detached("ztcamera", NULL, NULL, NULL);
+	} else if (strcmp(act, "screenshot") == 0) {
+		run_detached("sh", "-c", "mkdir -p ~/Pictures && grim ~/Pictures/ztos-$(date +%Y%m%d-%H%M%S).png", NULL);
+	} else if (strcmp(act, "switcher") == 0) {
+		if (server->switcher) switcher_close(server);
+		else switcher_open(server);
+	} else if (strcmp(act, "lock") == 0) {
+		screen_set(server, false);
+	} else if (strcmp(act, "command") == 0 && cmd && cmd[0]) {
+		run_detached("sh", "-c", cmd, NULL);
+	}
+}
+
+static int action_btn_held_fired(void *data) {
+	struct zt_server *server = data;
+	if (server->action_btn_held && !server->action_btn_long) {
+		server->action_btn_long = true;
+		hap(server, HAP_TAP, HG_NAV);
+		run_action_button(server, server->action_btn_hold, server->action_btn_hold_cmd);
+	}
+	return 0;
+}
+
 static int hwkey_nav(uint32_t keycode) {
 	switch (keycode) {
 	case KEY_BACK:
@@ -19660,6 +19718,25 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 				} else {
 					screen_set(server, false);
 				}
+			}
+		}
+		return;
+	}
+	if (event->keycode == KEY_CAMERA) {
+		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+			if (!server->screen_on) {
+				screen_set(server, true);
+			}
+			activity(server);
+			hap(server, HAP_TAP, HG_NAV);
+			server->action_btn_held = true;
+			server->action_btn_long = false;
+			wl_event_source_timer_update(server->action_btn_timer, LONG_PRESS_MS);
+		} else if (server->action_btn_held) {
+			wl_event_source_timer_update(server->action_btn_timer, 0);
+			server->action_btn_held = false;
+			if (!server->action_btn_long) {
+				run_action_button(server, server->action_btn, server->action_btn_cmd);
 			}
 		}
 		return;
@@ -24816,6 +24893,8 @@ int main(int argc, char *argv[]) {
 	server.tree_fd = -1;
 	server.nav_pressed = -1;
 	server.hwkey_held = -1;
+	snprintf(server.action_btn, sizeof(server.action_btn), "panel");
+	snprintf(server.action_btn_hold, sizeof(server.action_btn_hold), "flashlight");
 	if (hardware_nav_keys()) {
 		nav_h = 0;	/* until the config says otherwise */
 		wlr_log(WLR_INFO, "nav: the phone has its own keys; no nav bar");
@@ -25008,6 +25087,7 @@ int main(int argc, char *argv[]) {
 	server.long_press_timer = wl_event_loop_add_timer(server.loop, long_press_fired, &server);
 	server.hwkey_timer = wl_event_loop_add_timer(server.loop, hwkey_held_fired, &server);
 	server.power_timer = wl_event_loop_add_timer(server.loop, power_held_fired, &server);
+	server.action_btn_timer = wl_event_loop_add_timer(server.loop, action_btn_held_fired, &server);
 	server.press_timer = wl_event_loop_add_timer(server.loop, press_fired, &server);
 	server.key_repeat_timer = wl_event_loop_add_timer(server.loop, key_repeat_fired, &server);
 	server.repeat_index = -1;

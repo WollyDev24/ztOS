@@ -81,6 +81,7 @@ enum page {
 	PAGE_ACCENTS,	/* the accent picker, full screen */
 	PAGE_WALLS,	/* the background photo picker: categories, then one */
 	PAGE_NAVIGATION,
+	PAGE_ACTION_BTN,
 	PAGE_BOOST,	/* Dynamic Boost System: RapidBoost and IntelligentBoost */
 	PAGE_POWER,	/* Power Management: the category over Performance, Boost, Battery + sleep */
 	PAGE_PASSCODE,	/* the lock screen's passcode (zrn-passcoded): passcodepage.h */
@@ -139,6 +140,10 @@ enum action {
 	ACT_SCALE_CYCLE,
 	ACT_NAV_SIZE_CYCLE,
 	ACT_NAV_ICON,
+	ACT_ACTION_SHORT,
+	ACT_ACTION_HOLD,
+	ACT_ACTION_CMD,
+	ACT_ACTION_SAVE,
 	ACT_KEY_HEIGHT,
 	ACT_KEY_SOUND,
 	ACT_MOBILE_DATA,
@@ -245,6 +250,8 @@ static struct {
 	int timeout_idx;
 	int nav_size_idx;
 	int nav_icon_idx;
+	int action_btn, action_btn_hold;
+	char action_btn_cmd[256], action_btn_hold_cmd[256];
 	int scale_idx;
 
 	bool wifi_on, wifi_loading;
@@ -432,7 +439,25 @@ static double picker(cairo_t *cr, double y, const char *caption, const char *con
 	return zmc_picker(cr, y, caption, options, count, selected, open_picker == action, action);
 }
 
+static const char *const ACTION_IDS[] = {
+	"panel", "flashlight", "camera", "screenshot", "switcher", "lock", "command", "none"
+};
+static const char *const ACTION_NAMES[] = {
+	"Action Centre", "Flashlight", "Camera", "Screenshot", "App Switcher", "Lock screen", "Custom command", "Off"
+};
+#define N_ACTION_BTNS 8
+static int action_focus = -1;
+
+static int action_btn_index(const char *id) {
+	for (int i = 0; i < N_ACTION_BTNS; i++) {
+		if (strcmp(ACTION_IDS[i], id) == 0) return i;
+	}
+	return 0;
+}
+
 static void config_load(void) {
+	app.action_btn = 0; /* panel */
+	app.action_btn_hold = 1; /* flashlight */
 	char path[512], line[256];
 	config_path(path, sizeof(path));
 	FILE *f = fopen(path, "r");
@@ -447,6 +472,14 @@ static void config_load(void) {
 			snprintf(app.lock_wall, sizeof(app.lock_wall), "%s", val);
 		} else if (strcmp(key, "nav_center_icon") == 0) {
 			int n = atoi(val); app.nav_icon_idx = n < 0 ? 0 : n > 4 ? 4 : n;
+		} else if (strcmp(key, "action_btn") == 0) {
+			app.action_btn = action_btn_index(val);
+		} else if (strcmp(key, "action_btn_cmd") == 0) {
+			snprintf(app.action_btn_cmd, sizeof(app.action_btn_cmd), "%s", val);
+		} else if (strcmp(key, "action_btn_hold") == 0) {
+			app.action_btn_hold = action_btn_index(val);
+		} else if (strcmp(key, "action_btn_hold_cmd") == 0) {
+			snprintf(app.action_btn_hold_cmd, sizeof(app.action_btn_hold_cmd), "%s", val);
 		} else if (strcmp(key, "dotmatrix_palette") == 0) {
 			int n = isdigit((unsigned char)val[0]) ? atoi(val) : dm_palette_index(val);
 			app.palette = n < 0 || n >= DM_PALETTES ? 0 : n;
@@ -688,7 +721,7 @@ static void auto_load(void) {
 
 static void config_save(void) {
 	static const int timeouts[] = { 30, 60, 180, 300, 0 };
-	enum { N_KEYS = 25 + N_HAPTIC_GROUPS };
+	enum { N_KEYS = 29 + N_HAPTIC_GROUPS };
 	struct { const char *key; char value[300]; bool written; } keys[N_KEYS] = {
 		{ .key = "accent" }, { .key = "columns" }, { .key = "haptics" },
 		{ .key = "brightness" }, { .key = "timeout" }, { .key = "demo_tiles" },
@@ -729,6 +762,14 @@ static void config_save(void) {
 	snprintf(keys[23 + N_HAPTIC_GROUPS].value, 32, "%s", app.theme ? "light" : "dark");
 	keys[24 + N_HAPTIC_GROUPS].key = "frost";
 	snprintf(keys[24 + N_HAPTIC_GROUPS].value, 32, "%d", app.frost ? 1 : 0);
+	keys[25 + N_HAPTIC_GROUPS].key = "action_btn";
+	snprintf(keys[25 + N_HAPTIC_GROUPS].value, 32, "%s", ACTION_IDS[app.action_btn]);
+	keys[26 + N_HAPTIC_GROUPS].key = "action_btn_cmd";
+	snprintf(keys[26 + N_HAPTIC_GROUPS].value, sizeof(keys[0].value), "%s", app.action_btn_cmd);
+	keys[27 + N_HAPTIC_GROUPS].key = "action_btn_hold";
+	snprintf(keys[27 + N_HAPTIC_GROUPS].value, 32, "%s", ACTION_IDS[app.action_btn_hold]);
+	keys[28 + N_HAPTIC_GROUPS].key = "action_btn_hold_cmd";
+	snprintf(keys[28 + N_HAPTIC_GROUPS].value, sizeof(keys[0].value), "%s", app.action_btn_hold_cmd);
 	snprintf(keys[0].value, 32, "%s", ACCENTS[app.accent].name);
 	snprintf(keys[1].value, 32, "%d", app.columns);
 	snprintf(keys[2].value, 32, "%s", app.haptics ? "on" : "off");
@@ -1086,6 +1127,8 @@ static double draw_main(cairo_t *cr) {
 		ACCENTS[app.accent].name, app.columns);
 	y = zmc_entry(cr, y, "theme", detail, ACT_OPEN_PAGE, PAGE_THEME);
 	y = zmc_entry(cr, y, "navigation bar", "choose the centre icon", ACT_OPEN_PAGE, PAGE_NAVIGATION);
+	snprintf(detail, sizeof(detail), "%s / hold: %s", ACTION_NAMES[app.action_btn], ACTION_NAMES[app.action_btn_hold]);
+	y = zmc_entry(cr, y, "action button", detail, ACT_OPEN_PAGE, PAGE_ACTION_BTN);
 
 	/* the screen's real level: the config's is only where it last started,
 	 * and auto brightness moves on from it */
@@ -2640,6 +2683,22 @@ static double draw_date(cairo_t *cr) {
 }
 
 static void typed(const char *text) {
+	if (zmc.page == PAGE_ACTION_BTN && action_focus >= 0) {
+		char *field = action_focus == 0 ? app.action_btn_cmd : app.action_btn_hold_cmd;
+		size_t cap = sizeof(app.action_btn_cmd);
+		size_t len = strlen(field);
+		if (text[0] == '\b') {
+			if (len) field[len - 1] = 0;
+		} else if (text[0] == '\n') {
+			action_focus = -1;
+			zmc_keyboard(false);
+			config_save();
+		} else if (text[0] >= ' ' && text[0] < 127 && len + 1 < cap) {
+			field[len] = text[0];
+			field[len + 1] = 0;
+		}
+		return;
+	}
 	if (zmc.page == PAGE_PASSCODE_ENTRY && pc.typing) { pc_type(text); return; }
     if (zmc.page == PAGE_DATE && date_focus >= 0 && !date_pipe) {
         char *field = date_fields[date_focus]; size_t len = strlen(field);
@@ -3425,6 +3484,23 @@ static double render_page_content(cairo_t *cr, int p) {
 		}
 		return y + 3 * (h + gap);
 	}
+	case PAGE_ACTION_BTN: {
+		double y = zmc_header(cr, "action button");
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x666666 : 0x999999);
+		y += zmc_text(cr, "Remap the physical Bixby button. Flashlight, Camera, and Lock work on the lock screen; panel and custom commands require unlocking.", FONT_REGULAR, 13, MARGIN, y, zmc.width - 2 * MARGIN) + 12;
+		y = picker(cr, y, "Short press", ACTION_NAMES, N_ACTION_BTNS, app.action_btn, ACT_ACTION_SHORT);
+		if (app.action_btn == 6) {
+			y = zmc_textbox(cr, y, "Short press command", app.action_btn_cmd, action_focus == 0, ACT_ACTION_CMD, 0);
+		}
+		y = picker(cr, y, "Long press", ACTION_NAMES, N_ACTION_BTNS, app.action_btn_hold, ACT_ACTION_HOLD);
+		if (app.action_btn_hold == 6) {
+			y = zmc_textbox(cr, y, "Long press command", app.action_btn_hold_cmd, action_focus == 1, ACT_ACTION_CMD, 1);
+		}
+		if (app.action_btn == 6 || app.action_btn_hold == 6) {
+			y = zmc_entry(cr, y, "save command", "apply changes to ztmetro", ACT_ACTION_SAVE, 0);
+		}
+		return y + 20;
+	}
 	case PAGE_DISPLAY: return draw_display(cr);
 	case PAGE_WIFI: return draw_wifi(cr);
 	case PAGE_BLUETOOTH: return draw_bluetooth(cr);
@@ -3455,6 +3531,7 @@ static bool is_picker(int action) {
 	case ACT_RINGTONE: case ACT_VIBE_PATTERN:
 	case ACT_TICKLE_BATTERY: case ACT_TICKLE_CHARGING: case ACT_TICKLE_SAVER:
 	case ACT_DEV_MENU_SPEED: case ACT_APN_AUTH: case ACT_DATE_REGION: case ACT_DATE_LANG:
+	case ACT_ACTION_SHORT: case ACT_ACTION_HOLD:
 		return true;
 	}
 	return action >= ACT_QUICK_SLOT && action <= ACT_QUICK_LAST;
@@ -3499,6 +3576,21 @@ static void activate(int action, int arg) {
 		break;
 	case ACT_NAV_ICON:
 		if (arg >= 0 && arg <= 4) { app.nav_icon_idx = arg; config_save(); }
+		break;
+	case ACT_ACTION_SHORT:
+		if (arg >= 0 && arg < N_ACTION_BTNS) { app.action_btn = arg; config_save(); }
+		break;
+	case ACT_ACTION_HOLD:
+		if (arg >= 0 && arg < N_ACTION_BTNS) { app.action_btn_hold = arg; config_save(); }
+		break;
+	case ACT_ACTION_CMD:
+		action_focus = arg;
+		zmc_keyboard(true);
+		break;
+	case ACT_ACTION_SAVE:
+		action_focus = -1;
+		zmc_keyboard(false);
+		config_save();
 		break;
 	case ACT_APN_FIELD:
 		apn_focus = arg;
@@ -4314,6 +4406,7 @@ static bool back(void) {
 		return true;
 	}
 	if (zmc.page == PAGE_DATE) { date_focus = -1; zmc_keyboard(false); }
+	if (zmc.page == PAGE_ACTION_BTN) { action_focus = -1; zmc_keyboard(false); }
 	if (zmc.page == PAGE_APN) {
 		apn_focus = -1;
 		zmc_keyboard(false);
