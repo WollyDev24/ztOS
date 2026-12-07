@@ -353,6 +353,34 @@ def cmd_search(query):
     emit_videos(videos)
 
 
+def _find_views(node):
+    if isinstance(node, dict):
+        if "videoPrimaryInfoRenderer" in node:
+            vc = node["videoPrimaryInfoRenderer"].get("viewCount", {}).get("videoViewCountRenderer", {})
+            return text_of(vc.get("shortViewCountText")) or text_of(vc.get("viewCount"))
+        for v in node.values():
+            res = _find_views(v)
+            if res:
+                return res
+    elif isinstance(node, list):
+        for x in node:
+            res = _find_views(x)
+            if res:
+                return res
+    return ""
+
+
+def cmd_watch_info(vid):
+    data = innertube_request("next", {"videoId": vid})
+    views = _find_views(data) if data else ""
+    if views:
+        print(f"META\t{clean_tsv(views)}")
+    videos = []
+    if data:
+        extract_videos(data, videos, {vid})
+    emit_videos(videos[:10])
+
+
 def cmd_play(vid):
     import yt_dlp
     opts = {
@@ -402,6 +430,8 @@ def main():
         cmd_search(sys.argv[2])
     elif cmd == "play" and len(sys.argv) >= 3:
         cmd_play(sys.argv[2])
+    elif cmd == "watch-info" and len(sys.argv) >= 3:
+        cmd_watch_info(sys.argv[2])
     else:
         sys.exit(2)
 
