@@ -21629,6 +21629,10 @@ static bool rot_front_turns(struct zt_server *server) {
  * because an upright-only app is in front or coming, so it turns at once
  * whatever else is moving. */
 static int rot_target_urgent(struct zt_server *server, bool *urgent) {
+	if (server->bars_hidden && !server->shown && !server->pending_command[0]) {
+		server->bars_hidden = false;
+		server->orient_forced = -1;
+	}
 	int want = 0;
 	*urgent = false;
 	if (server->orient_forced >= 0) {
