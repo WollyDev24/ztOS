@@ -369,7 +369,20 @@ static void mpv_ensure_fbo(int w, int h) {
 	mpv_fbo_h = h;
 }
 
+static void set_shell_orient(bool landscape) {
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	char path[256];
+	snprintf(path, sizeof(path), "%s/ztmetro.ctl", rt && rt[0] ? rt : "/tmp");
+	int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) return;
+	const char *cmd = landscape ? "orient 90\n" : "orient auto\n";
+	ssize_t r = write(fd, cmd, strlen(cmd));
+	(void)r;
+	close(fd);
+}
+
 static void mpv_stop(void) {
+	if (mpv_fullscreen) set_shell_orient(false);
 	if (mpv_ctx) {
 		const char *cmd[] = { "stop", NULL };
 		mpv_command_async(mpv_ctx, 0, cmd);
@@ -584,6 +597,7 @@ static void tick(void) {
 			mpv_event *ev = mpv_wait_event(mpv_ctx, 0);
 			if (ev->event_id == MPV_EVENT_NONE) break;
 			if (ev->event_id == MPV_EVENT_END_FILE) {
+				if (mpv_fullscreen) set_shell_orient(false);
 				mpv_active = false;
 				mpv_fullscreen = false;
 				hud_visible = true;
@@ -1045,6 +1059,7 @@ static void activate(int action, int arg) {
 	case ACT_FULLSCREEN:
 		if (mpv_active) {
 			mpv_fullscreen = !mpv_fullscreen;
+			set_shell_orient(mpv_fullscreen);
 			hud_visible = true;
 			hud_ticks = 35;
 			hud_dirty = true;
@@ -1102,6 +1117,7 @@ static bool back(void) {
 	if (zmc.page == PAGE_WATCH) {
 		if (mpv_fullscreen) {
 			mpv_fullscreen = false;
+			set_shell_orient(false);
 			hud_visible = true;
 			hud_ticks = 35;
 			hud_dirty = true;
@@ -1300,6 +1316,7 @@ int main(void) {
 	zmc_every(100, tick);
 	spawn_job(JOB_AUTH_STATUS, "auth-status", NULL);
 	int rc = zmc_run(&app, PAGE_HOME);
+	if (mpv_fullscreen) set_shell_orient(false);
 	if (mpv_gl) mpv_render_context_free(mpv_gl);
 	if (mpv_ctx) mpv_terminate_destroy(mpv_ctx);
 	if (hud_sf) cairo_surface_destroy(hud_sf);
