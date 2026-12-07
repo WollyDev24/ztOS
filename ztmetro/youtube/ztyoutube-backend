@@ -391,25 +391,39 @@ def cmd_play(vid):
     }
     if os.path.exists(COOKIES_PATH):
         opts["cookiefile"] = COOKIES_PATH
+    vurl = ""
+    aurl = ""
+    title = vid
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+        title = info.get("title", vid)
+        req = info.get("requested_formats")
+        if req:
+            vurl = req[0].get("url", "")
+            if len(req) > 1:
+                aurl = req[1].get("url", "")
+        else:
+            vurl = info.get("url", "")
     except Exception as e:
-        print(f"ERROR\t{clean_tsv(str(e))}")
-        return
-    vurl = ""
-    aurl = ""
-    req = info.get("requested_formats")
-    if req:
-        vurl = req[0].get("url", "")
-        if len(req) > 1:
-            aurl = req[1].get("url", "")
-    else:
-        vurl = info.get("url", "")
+        yt_err = str(e)
+        data = innertube_request("player", {"videoId": vid}) or {}
+        sd = data.get("streamingData") or {}
+        vd = data.get("videoDetails") or {}
+        title = vd.get("title") or vid
+        fmts = [f for f in (sd.get("formats") or []) if f.get("url")]
+        if fmts:
+            fmts.sort(key=lambda f: int(f.get("height") or 0), reverse=True)
+            vurl = fmts[0]["url"]
+        elif sd.get("hlsManifestUrl"):
+            vurl = sd["hlsManifestUrl"]
+        else:
+            print(f"ERROR\t{clean_tsv(yt_err)}")
+            return
     if not vurl:
         print("ERROR\tNo playable stream found")
         return
-    print(f"URL\t{clean_tsv(vurl)}\t{clean_tsv(aurl)}\t{clean_tsv(info.get('title', vid))}")
+    print(f"URL\t{clean_tsv(vurl)}\t{clean_tsv(aurl)}\t{clean_tsv(title)}")
 
 
 def main():
