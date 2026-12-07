@@ -41,6 +41,8 @@ void zmg_row_upload(unsigned texture, cairo_surface_t *source);
 void zmg_row_draw(unsigned texture, double u0, double v0, double u1, double v1,
 		const struct zmg_vertex corners[4], float alpha);
 void zmg_row_free(unsigned texture);
+void zmg_gl_restore(void);
+void zmg_gl_tex_draw(unsigned texture, const struct zmg_vertex corners[4], float alpha);
 void zmg_report(const char *app_id);
 void zmg_fini(void);
 /* below 1: what zmg_surface and zmg_dmabuf_draw draw shows through that share

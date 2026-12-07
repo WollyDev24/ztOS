@@ -550,3 +550,38 @@ void zmg_dmabuf_draw(void *image, const struct zmg_vertex c[4], float alpha) {
 	vertices(v);
 	glUniform1i(gpu.native, 0);
 }
+
+void zmg_gl_restore(void) {
+	if (!gpu.ready) return;
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glViewport(0, 0, gpu.w * gpu.scale, gpu.h * gpu.scale);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_DEPTH_TEST);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	glUseProgram(gpu.program);
+	glUniform2f(gpu.size, gpu.w, gpu.h);
+	glUniform1f(gpu.eye, (gpu.h / 2.0) / tan(34.0 * 3.141592653589793 / 360.0));
+	glActiveTexture(GL_TEXTURE0);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+}
+
+void zmg_gl_tex_draw(unsigned texture, const struct zmg_vertex c[4], float alpha) {
+	if (!texture || !gpu.ready || alpha <= 0.001) return;
+	float v[20];
+	for (int j = 0; j < 4; j++) {
+		v[j*5] = c[j].x; v[j*5+1] = c[j].y; v[j*5+2] = c[j].z;
+		v[j*5+3] = (j & 1) ? 1 : 0; v[j*5+4] = (j & 2) ? 1 : 0;
+	}
+	glUniform1i(gpu.solid, 0);
+	glUniform1i(gpu.native, 1);
+	glUniform1f(gpu.reveal, zmg_reveal);
+	glUniform1f(gpu.dpitch, zmg_dot_pitch * gpu.scale);
+	glUniform1i(gpu.opaque, 1);
+	glUniform1f(gpu.alpha, alpha);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)texture);
+	vertices(v);
+	glUniform1i(gpu.native, 0);
+}

@@ -2,22 +2,23 @@
 #define _GNU_SOURCE
 #include "zrnmetrocore.h"
 
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <math.h>
+#include <mpv/client.h>
+#include <mpv/render_gl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define BACKEND "/usr/local/libexec/ztyoutube-backend"
 #define LOGIN_HELPER "/usr/local/libexec/ztyoutube-login"
-#define MPV_SOCK "/tmp/ztyoutube-mpv.sock"
 #define MAX_VIDEOS 32
 
 enum {
@@ -98,6 +99,30 @@ static bool mpv_paused;
 static double mpv_pos;
 static double mpv_dur;
 static int mpv_poll_ticks;
+
+static mpv_handle *mpv_ctx;
+static mpv_render_context *mpv_gl;
+static GLuint mpv_fbo;
+static GLuint mpv_tex;
+static int mpv_fbo_w;
+static int mpv_fbo_h;
+static int mpv_wake_pipe[2] = { -1, -1 };
+static bool mpv_need_render;
+static bool mpv_has_frame;
+static bool mpv_fullscreen;
+
+static bool hud_visible = true;
+static bool hud_dirty = true;
+static int hud_ticks;
+static cairo_surface_t *hud_sf;
+static unsigned hud_rev;
+static int hud_sf_w;
+static int hud_sf_h;
+
+static double watch_stage_y = 128;
+static double watch_stage_w = 480;
+static double watch_stage_h = 270;
+static double touch_down_x, touch_down_y;
 
 /* active async backend job */
 static enum job_kind cur_job;
@@ -256,92 +281,130 @@ static void spawn_job(enum job_kind kind, const char *arg1, const char *arg2) {
 	fprintf(stderr, "ztyoutube: spawn kind=%d pid=%d fd=%d\n", (int)kind, (int)pid, job_fd);
 }
 
-static bool mpv_ipc(const char *cmd, char *reply, size_t rcap) {
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0) return false;
-	struct timeval tv = { 0, 50000 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	struct sockaddr_un sa = { .sun_family = AF_UNIX };
-	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", MPV_SOCK);
-	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-		close(fd);
+static void *mpv_get_proc(void *ctx, const char *name) {
+	(void)ctx;
+	return (void *)eglGetProcAddress(name);
+}
+
+static void on_mpv_render_update(void *ctx) {
+	(void)ctx;
+	if (mpv_wake_pipe[1] >= 0) {
+		char b = 'u';
+		ssize_t r = write(mpv_wake_pipe[1], &b, 1);
+		(void)r;
+	}
+}
+
+static void on_mpv_wake(int fd, void *data) {
+	(void)data;
+	char buf[64];
+	while (read(fd, buf, sizeof(buf)) > 0) {}
+	mpv_need_render = true;
+	if (zmc.page == PAGE_WATCH) zmc_present();
+}
+
+static bool mpv_ensure_init(void) {
+	if (mpv_ctx) return true;
+	if (mpv_wake_pipe[0] < 0) {
+		if (pipe2(mpv_wake_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+			zmc_watch_fd(mpv_wake_pipe[0], on_mpv_wake, NULL);
+		}
+	}
+	mpv_ctx = mpv_create();
+	if (!mpv_ctx) return false;
+	mpv_set_option_string(mpv_ctx, "vo", "libmpv");
+	mpv_set_option_string(mpv_ctx, "hwdec", "auto-safe");
+	mpv_set_option_string(mpv_ctx, "ao", "pipewire,pulse,alsa");
+	mpv_set_option_string(mpv_ctx, "ytdl", "no");
+	mpv_set_option_string(mpv_ctx, "keep-open", "yes");
+	mpv_set_option_string(mpv_ctx, "cache", "yes");
+	mpv_set_option_string(mpv_ctx, "demuxer-max-bytes", "32M");
+	mpv_set_option_string(mpv_ctx, "framedrop", "vo");
+	mpv_set_option_string(mpv_ctx, "vd-lavc-threads", "4");
+	if (mpv_initialize(mpv_ctx) < 0) {
+		mpv_terminate_destroy(mpv_ctx);
+		mpv_ctx = NULL;
 		return false;
 	}
-	size_t clen = strlen(cmd);
-	if (write(fd, cmd, clen) != (ssize_t)clen || write(fd, "\n", 1) != 1) {
-		close(fd);
+	return true;
+}
+
+static bool mpv_ensure_gl(void) {
+	if (mpv_gl) return true;
+	if (!mpv_ctx || !zmc_gpu_ready()) return false;
+	mpv_opengl_init_params gl_init = { .get_proc_address = mpv_get_proc };
+	mpv_render_param params[] = {
+		{ MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_OPENGL },
+		{ MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+		{ MPV_RENDER_PARAM_INVALID, NULL },
+	};
+	if (mpv_render_context_create(&mpv_gl, mpv_ctx, params) < 0) {
+		fprintf(stderr, "ztyoutube: mpv_render_context_create failed\n");
 		return false;
 	}
-	if (reply && rcap > 0) {
-		ssize_t n = read(fd, reply, rcap - 1);
-		reply[n > 0 ? n : 0] = 0;
-	}
-	close(fd);
+	mpv_render_context_set_update_callback(mpv_gl, on_mpv_render_update, NULL);
 	return true;
 }
 
-static bool mpv_get_num(const char *prop, double *out) {
-	char cmd[128], buf[512];
-	snprintf(cmd, sizeof(cmd), "{\"command\":[\"get_property\",\"%s\"]}", prop);
-	if (!mpv_ipc(cmd, buf, sizeof(buf))) return false;
-	char *d = strstr(buf, "\"data\":");
-	if (!d) return false;
-	d += 7;
-	if (strncmp(d, "null", 4) == 0) return false;
-	*out = strtod(d, NULL);
-	return true;
+static void mpv_ensure_fbo(int w, int h) {
+	if (w < 64) w = 64;
+	if (h < 64) h = 64;
+	if (mpv_fbo && mpv_fbo_w == w && mpv_fbo_h == h) return;
+	if (!mpv_tex) glGenTextures(1, &mpv_tex);
+	if (!mpv_fbo) glGenFramebuffers(1, &mpv_fbo);
+	glBindTexture(GL_TEXTURE_2D, mpv_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glBindFramebuffer(GL_FRAMEBUFFER, mpv_fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mpv_tex, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	mpv_fbo_w = w;
+	mpv_fbo_h = h;
 }
 
-static bool mpv_get_bool(const char *prop, bool *out) {
-	char cmd[128], buf[512];
-	snprintf(cmd, sizeof(cmd), "{\"command\":[\"get_property\",\"%s\"]}", prop);
-	if (!mpv_ipc(cmd, buf, sizeof(buf))) return false;
-	char *d = strstr(buf, "\"data\":");
-	if (!d) return false;
-	d += 7;
-	*out = (strncmp(d, "true", 4) == 0);
-	return true;
-}
-
-static void launch_mpv(const char *vurl, const char *aurl, const char *title) {
-	if (mpv_active) {
-		mpv_ipc("{\"command\":[\"quit\"]}", NULL, 0);
-		usleep(60000);
+static void mpv_stop(void) {
+	if (mpv_ctx) {
+		const char *cmd[] = { "stop", NULL };
+		mpv_command_async(mpv_ctx, 0, cmd);
 	}
-	unlink(MPV_SOCK);
-	pid_t pid = fork();
-	if (pid == 0) {
-		int null = open("/dev/null", O_RDWR | O_CLOEXEC);
-		if (null >= 0) {
-			dup2(null, STDIN_FILENO);
-			dup2(null, STDOUT_FILENO);
-			dup2(null, STDERR_FILENO);
-			close(null);
-		}
-		char audio_arg[4200];
-		char title_arg[300];
-		snprintf(title_arg, sizeof(title_arg), "--force-media-title=%s", title && title[0] ? title : "YouTube");
-		if (aurl && aurl[0]) {
-			snprintf(audio_arg, sizeof(audio_arg), "--audio-file=%s", aurl);
-			execlp("mpv", "mpv", "--force-window=yes", "--fs", "--vo=gpu", "--hwdec=auto-safe",
-				"--framedrop=vo", "--vd-lavc-threads=4", "--cache=yes", "--demuxer-max-bytes=32M",
-				"--input-ipc-server=" MPV_SOCK,
-				"--script-opts=osc-layout=bottombar,osc-seekbarstyle=bar,osc-scalefullscreen=2.2,osc-scalewindowed=2.2,osc-hidetimeout=4000,osc-timems=no",
-				"--ytdl=no", title_arg, audio_arg, vurl, (char *)NULL);
-		} else {
-			execlp("mpv", "mpv", "--force-window=yes", "--fs", "--vo=gpu", "--hwdec=auto-safe",
-				"--framedrop=vo", "--vd-lavc-threads=4", "--cache=yes", "--demuxer-max-bytes=32M",
-				"--input-ipc-server=" MPV_SOCK,
-				"--script-opts=osc-layout=bottombar,osc-seekbarstyle=bar,osc-scalefullscreen=2.2,osc-scalewindowed=2.2,osc-hidetimeout=4000,osc-timems=no",
-				"--ytdl=no", title_arg, vurl, (char *)NULL);
-		}
-		_exit(127);
-	}
-	mpv_active = true;
+	mpv_active = false;
+	mpv_has_frame = false;
+	mpv_fullscreen = false;
 	mpv_paused = false;
 	mpv_pos = 0;
 	mpv_dur = 0;
+	hud_visible = true;
+	hud_dirty = true;
+}
+
+static void launch_mpv(const char *vurl, const char *aurl, const char *title) {
+	if (!mpv_ensure_init()) {
+		snprintf(watch_status, sizeof(watch_status), "Failed to init libmpv");
+		return;
+	}
+	int pause_flag = 0;
+	mpv_set_property(mpv_ctx, "pause", MPV_FORMAT_FLAG, &pause_flag);
+	if (title && title[0]) mpv_set_property_string(mpv_ctx, "force-media-title", title);
+	if (aurl && aurl[0]) {
+		mpv_set_property_string(mpv_ctx, "audio-files", aurl);
+	} else {
+		mpv_set_property_string(mpv_ctx, "audio-files", "");
+	}
+	const char *cmd[] = { "loadfile", vurl, "replace", NULL };
+	mpv_command_async(mpv_ctx, 0, cmd);
+	mpv_active = true;
+	mpv_paused = false;
+	mpv_has_frame = false;
+	mpv_need_render = true;
+	mpv_pos = 0;
+	mpv_dur = 0;
+	hud_visible = true;
+	hud_ticks = 35;
+	hud_dirty = true;
+	zmc_present();
 }
 
 static void finish_job(void) {
@@ -507,22 +570,40 @@ static void tick(void) {
 			spawn_job(JOB_CODE_POLL, "auth-code-poll", NULL);
 		}
 	}
-	if (zmc.page == PAGE_WATCH && mpv_active && (++mpv_poll_ticks >= 10)) {
-		mpv_poll_ticks = 0;
-		double pos = mpv_pos, dur = mpv_dur;
-		bool paused = mpv_paused;
-		if (!mpv_get_bool("pause", &paused)) {
-			mpv_active = false;
-			snprintf(watch_status, sizeof(watch_status), "Playback ended");
-			zmc_redraw();
-		} else {
-			mpv_get_num("time-pos", &pos);
-			mpv_get_num("duration", &dur);
+	if (zmc.page == PAGE_WATCH && mpv_ctx && mpv_active) {
+		while (mpv_ctx) {
+			mpv_event *ev = mpv_wait_event(mpv_ctx, 0);
+			if (ev->event_id == MPV_EVENT_NONE) break;
+			if (ev->event_id == MPV_EVENT_END_FILE) {
+				mpv_active = false;
+				mpv_fullscreen = false;
+				hud_visible = true;
+				hud_dirty = true;
+				snprintf(watch_status, sizeof(watch_status), "Playback ended");
+				zmc_redraw();
+			}
+		}
+		if (hud_visible && !mpv_paused && mpv_has_frame && hud_ticks > 0) {
+			if (--hud_ticks == 0) {
+				hud_visible = false;
+				zmc_present();
+			}
+		}
+		if (++mpv_poll_ticks >= 5) {
+			mpv_poll_ticks = 0;
+			double pos = mpv_pos, dur = mpv_dur;
+			int pflag = mpv_paused ? 1 : 0;
+			mpv_get_property(mpv_ctx, "pause", MPV_FORMAT_FLAG, &pflag);
+			mpv_get_property(mpv_ctx, "time-pos", MPV_FORMAT_DOUBLE, &pos);
+			mpv_get_property(mpv_ctx, "duration", MPV_FORMAT_DOUBLE, &dur);
+			bool paused = (pflag != 0);
 			if ((int)pos != (int)mpv_pos || (int)dur != (int)mpv_dur || paused != mpv_paused) {
 				mpv_pos = pos;
 				mpv_dur = dur;
 				mpv_paused = paused;
-				zmc_redraw();
+				hud_dirty = true;
+				if (mpv_has_frame) zmc_present();
+				else zmc_redraw();
 			}
 		}
 	}
@@ -579,6 +660,117 @@ static double render_feed(cairo_t *cr, double y, int fidx) {
 		y += th + 14;
 	}
 	return y + 20;
+}
+
+static void draw_player_hud(cairo_t *cr, double sx, double sy, double vw, double vh, bool add_hits) {
+	struct video_item *v = &active_video;
+	/* subtle dark scrim so white Metro transport icons pop */
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.36);
+	cairo_rectangle(cr, sx, sy, vw, vh);
+	cairo_fill(cr);
+
+	/* top-right quality / status pill */
+	const char *badge = play_loading ? "LOADING" : (mpv_active ? (mpv_paused ? "PAUSED · 720p" : "PLAYING · 720p") : "720p H.264");
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
+	cairo_rectangle(cr, sx + vw - 116, sy + 10, 104, 22);
+	cairo_fill(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_text(cr, badge, "Segoe UI Semibold", 11, sx + vw - 108, sy + 13, 0);
+
+	/* centered Metro transport buttons: [-10s]  [Play/Pause]  [+10s] */
+	double cx = sx + vw / 2.0;
+	double cy = sy + vh / 2.0;
+	double main_r = 28.0, side_r = 20.0, gap = 64.0;
+
+	/* -10s ring */
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
+	cairo_arc(cr, cx - gap, cy, side_r, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	cairo_set_line_width(cr, 2.0);
+	cairo_arc(cr, cx - gap, cy, side_r, 0, 2 * M_PI);
+	cairo_stroke(cr);
+	zmc_text(cr, "-10", "Segoe UI Semibold", 12, cx - gap - 11, cy - 8, 0);
+	if (add_hits) zmc_add_hit(cx - gap - side_r - 6, cy - side_r - 6, 2 * (side_r + 6), 2 * (side_r + 6), ACT_SEEK_BACK, 0);
+
+	/* center Play / Pause ring */
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
+	cairo_arc(cr, cx, cy, main_r, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	cairo_set_line_width(cr, 2.5);
+	cairo_arc(cr, cx, cy, main_r, 0, 2 * M_PI);
+	cairo_stroke(cr);
+	if (mpv_active && !mpv_paused) {
+		cairo_rectangle(cr, cx - 8, cy - 11, 5, 22);
+		cairo_rectangle(cr, cx + 3, cy - 11, 5, 22);
+		cairo_fill(cr);
+	} else {
+		cairo_move_to(cr, cx - 7, cy - 12);
+		cairo_line_to(cr, cx + 13, cy);
+		cairo_line_to(cr, cx - 7, cy + 12);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+	}
+	if (add_hits) zmc_add_hit(cx - main_r - 6, cy - main_r - 6, 2 * (main_r + 6), 2 * (main_r + 6), ACT_PLAY, 0);
+
+	/* +10s ring */
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
+	cairo_arc(cr, cx + gap, cy, side_r, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	cairo_set_line_width(cr, 2.0);
+	cairo_arc(cr, cx + gap, cy, side_r, 0, 2 * M_PI);
+	cairo_stroke(cr);
+	zmc_text(cr, "+10", "Segoe UI Semibold", 12, cx + gap - 12, cy - 8, 0);
+	if (add_hits) zmc_add_hit(cx + gap - side_r - 6, cy - side_r - 6, 2 * (side_r + 6), 2 * (side_r + 6), ACT_SEEK_FWD, 0);
+
+	/* bottom timecode + fullscreen icon */
+	char tcode[64];
+	int ipos = (int)mpv_pos, idur = (int)mpv_dur;
+	if (mpv_active && idur > 0) {
+		snprintf(tcode, sizeof(tcode), "%d:%02d / %d:%02d", ipos / 60, ipos % 60, idur / 60, idur % 60);
+	} else if (v->duration[0]) {
+		snprintf(tcode, sizeof(tcode), "0:00 / %s", v->duration);
+	} else {
+		snprintf(tcode, sizeof(tcode), "0:00");
+	}
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_text(cr, tcode, "Segoe UI Semibold", 12, sx + 12, sy + vh - 28, 0);
+
+	/* fullscreen corner icon */
+	double fx = sx + vw - 28, fy = sy + vh - 26;
+	cairo_set_line_width(cr, 2.0);
+	cairo_move_to(cr, fx, fy + 5); cairo_line_to(cr, fx, fy); cairo_line_to(cr, fx + 5, fy);
+	cairo_move_to(cr, fx + 11, fy); cairo_line_to(cr, fx + 16, fy); cairo_line_to(cr, fx + 16, fy + 5);
+	cairo_move_to(cr, fx, fy + 11); cairo_line_to(cr, fx, fy + 16); cairo_line_to(cr, fx + 5, fy + 16);
+	cairo_move_to(cr, fx + 11, fy + 16); cairo_line_to(cr, fx + 16, fy + 16); cairo_line_to(cr, fx + 16, fy + 11);
+	cairo_stroke(cr);
+	if (add_hits) zmc_add_hit(sx + vw - 48, sy + vh - 40, 48, 36, ACT_FULLSCREEN, 0);
+
+	/* Metro accent progress bar at bottom of stage (tap to seek) */
+	double bar_h = 4.0;
+	double bar_y = sy + vh - bar_h;
+	cairo_set_source_rgba(cr, 1, 1, 1, 0.30);
+	cairo_rectangle(cr, sx, bar_y, vw, bar_h);
+	cairo_fill(cr);
+	double frac = (mpv_active && mpv_dur > 0.1) ? (mpv_pos / mpv_dur) : 0.0;
+	if (frac < 0) frac = 0;
+	if (frac > 1) frac = 1;
+	zmc_accent(cr);
+	cairo_rectangle(cr, sx, bar_y, vw * frac, bar_h);
+	cairo_fill(cr);
+	if (mpv_active && mpv_dur > 0.1) {
+		cairo_arc(cr, sx + vw * frac, bar_y + bar_h / 2.0, 6.0, 0, 2 * M_PI);
+		cairo_fill(cr);
+	}
+	if (add_hits) {
+		for (int s = 0; s < 10; s++) {
+			double rx = sx + (vw - 48.0) * s / 10.0;
+			double rw = (vw - 48.0) / 10.0;
+			zmc_add_hit(rx, sy + vh - 24, rw, 26, ACT_SEEK_PCT, s * 10 + 5);
+		}
+	}
 }
 
 static double render(cairo_t *cr, int page) {
@@ -644,8 +836,11 @@ static double render(cairo_t *cr, int page) {
 	double vw = zmc.width;
 	double vh = floor(vw * 9.0 / 16.0);
 	double stage_y = y;
+	watch_stage_y = stage_y;
+	watch_stage_w = vw;
+	watch_stage_h = vh;
 
-	/* 16:9 edge-to-edge Metro video stage */
+	/* 16:9 edge-to-edge Metro video stage (thumbnail fallback until libmpv renders) */
 	if (v->thumb) {
 		int sw = cairo_image_surface_get_width(v->thumb);
 		int sh = cairo_image_surface_get_height(v->thumb);
@@ -662,111 +857,7 @@ static double render(cairo_t *cr, int page) {
 		cairo_rectangle(cr, 0, stage_y, vw, vh);
 		cairo_fill(cr);
 	}
-	/* subtle dark scrim so white Metro transport icons pop */
-	cairo_set_source_rgba(cr, 0, 0, 0, 0.42);
-	cairo_rectangle(cr, 0, stage_y, vw, vh);
-	cairo_fill(cr);
-
-	/* top-right quality / status pill */
-	const char *badge = play_loading ? "LOADING" : (mpv_active ? (mpv_paused ? "PAUSED · 720p" : "PLAYING · 720p") : "720p H.264");
-	cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
-	cairo_rectangle(cr, vw - 116, stage_y + 10, 104, 22);
-	cairo_fill(cr);
-	cairo_set_source_rgb(cr, 1, 1, 1);
-	zmc_text(cr, badge, "Segoe UI Semibold", 11, vw - 108, stage_y + 13, 0);
-
-	/* centered Metro transport buttons: [-10s]  [Play/Pause]  [+10s] */
-	double cx = vw / 2.0;
-	double cy = stage_y + vh / 2.0;
-	double main_r = 28.0, side_r = 20.0, gap = 64.0;
-
-	/* -10s ring */
-	cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
-	cairo_arc(cr, cx - gap, cy, side_r, 0, 2 * M_PI);
-	cairo_fill(cr);
-	cairo_set_source_rgb(cr, 1, 1, 1);
-	cairo_set_line_width(cr, 2.0);
-	cairo_arc(cr, cx - gap, cy, side_r, 0, 2 * M_PI);
-	cairo_stroke(cr);
-	zmc_text(cr, "-10", "Segoe UI Semibold", 12, cx - gap - 11, cy - 8, 0);
-	zmc_add_hit(cx - gap - side_r - 6, cy - side_r - 6, 2 * (side_r + 6), 2 * (side_r + 6), ACT_SEEK_BACK, 0);
-
-	/* center Play / Pause ring */
-	cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
-	cairo_arc(cr, cx, cy, main_r, 0, 2 * M_PI);
-	cairo_fill(cr);
-	cairo_set_source_rgb(cr, 1, 1, 1);
-	cairo_set_line_width(cr, 2.5);
-	cairo_arc(cr, cx, cy, main_r, 0, 2 * M_PI);
-	cairo_stroke(cr);
-	if (mpv_active && !mpv_paused) {
-		cairo_rectangle(cr, cx - 8, cy - 11, 5, 22);
-		cairo_rectangle(cr, cx + 3, cy - 11, 5, 22);
-		cairo_fill(cr);
-	} else {
-		cairo_move_to(cr, cx - 7, cy - 12);
-		cairo_line_to(cr, cx + 13, cy);
-		cairo_line_to(cr, cx - 7, cy + 12);
-		cairo_close_path(cr);
-		cairo_fill(cr);
-	}
-	zmc_add_hit(cx - main_r - 6, cy - main_r - 6, 2 * (main_r + 6), 2 * (main_r + 6), ACT_PLAY, 0);
-
-	/* +10s ring */
-	cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
-	cairo_arc(cr, cx + gap, cy, side_r, 0, 2 * M_PI);
-	cairo_fill(cr);
-	cairo_set_source_rgb(cr, 1, 1, 1);
-	cairo_set_line_width(cr, 2.0);
-	cairo_arc(cr, cx + gap, cy, side_r, 0, 2 * M_PI);
-	cairo_stroke(cr);
-	zmc_text(cr, "+10", "Segoe UI Semibold", 12, cx + gap - 12, cy - 8, 0);
-	zmc_add_hit(cx + gap - side_r - 6, cy - side_r - 6, 2 * (side_r + 6), 2 * (side_r + 6), ACT_SEEK_FWD, 0);
-
-	/* bottom timecode + fullscreen icon */
-	char tcode[64];
-	int ipos = (int)mpv_pos, idur = (int)mpv_dur;
-	if (mpv_active && idur > 0) {
-		snprintf(tcode, sizeof(tcode), "%d:%02d / %d:%02d", ipos / 60, ipos % 60, idur / 60, idur % 60);
-	} else if (v->duration[0]) {
-		snprintf(tcode, sizeof(tcode), "0:00 / %s", v->duration);
-	} else {
-		snprintf(tcode, sizeof(tcode), "0:00");
-	}
-	cairo_set_source_rgb(cr, 1, 1, 1);
-	zmc_text(cr, tcode, "Segoe UI Semibold", 12, 12, stage_y + vh - 28, 0);
-
-	/* fullscreen corner icon */
-	double fx = vw - 28, fy = stage_y + vh - 26;
-	cairo_set_line_width(cr, 2.0);
-	cairo_move_to(cr, fx, fy + 5); cairo_line_to(cr, fx, fy); cairo_line_to(cr, fx + 5, fy);
-	cairo_move_to(cr, fx + 11, fy); cairo_line_to(cr, fx + 16, fy); cairo_line_to(cr, fx + 16, fy + 5);
-	cairo_move_to(cr, fx, fy + 11); cairo_line_to(cr, fx, fy + 16); cairo_line_to(cr, fx + 5, fy + 16);
-	cairo_move_to(cr, fx + 11, fy + 16); cairo_line_to(cr, fx + 16, fy + 16); cairo_line_to(cr, fx + 16, fy + 11);
-	cairo_stroke(cr);
-	zmc_add_hit(vw - 48, stage_y + vh - 40, 48, 36, ACT_FULLSCREEN, 0);
-
-	/* Metro accent progress bar at bottom of stage (tap to seek) */
-	double bar_h = 4.0;
-	double bar_y = stage_y + vh - bar_h;
-	cairo_set_source_rgba(cr, 1, 1, 1, 0.30);
-	cairo_rectangle(cr, 0, bar_y, vw, bar_h);
-	cairo_fill(cr);
-	double frac = (mpv_active && mpv_dur > 0.1) ? (mpv_pos / mpv_dur) : 0.0;
-	if (frac < 0) frac = 0;
-	if (frac > 1) frac = 1;
-	zmc_accent(cr);
-	cairo_rectangle(cr, 0, bar_y, vw * frac, bar_h);
-	cairo_fill(cr);
-	if (mpv_active && mpv_dur > 0.1) {
-		cairo_arc(cr, vw * frac, bar_y + bar_h / 2.0, 6.0, 0, 2 * M_PI);
-		cairo_fill(cr);
-	}
-	for (int s = 0; s < 10; s++) {
-		double sx = (vw - 48.0) * s / 10.0;
-		double sw = (vw - 48.0) / 10.0;
-		zmc_add_hit(sx, stage_y + vh - 24, sw, 26, ACT_SEEK_PCT, s * 10 + 5);
-	}
+	draw_player_hud(cr, 0, stage_y, vw, vh, true);
 
 	/* Title + channel + views */
 	y = stage_y + vh + 14;
@@ -840,6 +931,7 @@ static void activate(int action, int arg) {
 		int fidx = (arg >> 8) & 3;
 		int idx = arg & 0xff;
 		if (fidx >= 0 && fidx < 4 && idx >= 0 && idx < feeds[fidx].count) {
+			mpv_stop();
 			if (fidx < 3) cur_return_page = fidx;
 			if (active_video.thumb) {
 				cairo_surface_destroy(active_video.thumb);
@@ -889,13 +981,15 @@ static void activate(int action, int arg) {
 		spawn_job(JOB_AUTH_STATUS, "auth-logout", NULL);
 		break;
 	case ACT_PLAY:
-		if (mpv_active) {
-			if (mpv_ipc("{\"command\":[\"cycle\",\"pause\"]}", NULL, 0)) {
-				mpv_paused = !mpv_paused;
-				zmc_redraw();
-				break;
-			}
-			mpv_active = false;
+		if (mpv_active && mpv_ctx) {
+			mpv_paused = !mpv_paused;
+			int pflag = mpv_paused ? 1 : 0;
+			mpv_set_property_async(mpv_ctx, 0, "pause", MPV_FORMAT_FLAG, &pflag);
+			hud_visible = true;
+			hud_ticks = 35;
+			hud_dirty = true;
+			zmc_present();
+			break;
 		}
 		if (!play_loading && has_active_video) {
 			play_loading = true;
@@ -904,32 +998,48 @@ static void activate(int action, int arg) {
 		}
 		break;
 	case ACT_SEEK_BACK:
-		if (mpv_active) {
-			mpv_ipc("{\"command\":[\"seek\",-10,\"relative\"]}", NULL, 0);
+		if (mpv_active && mpv_ctx) {
+			const char *cmd[] = { "seek", "-10", "relative", NULL };
+			mpv_command_async(mpv_ctx, 0, cmd);
 			if (mpv_pos > 10) mpv_pos -= 10;
 			else mpv_pos = 0;
-			zmc_redraw();
+			hud_visible = true;
+			hud_ticks = 35;
+			hud_dirty = true;
+			zmc_present();
 		}
 		break;
 	case ACT_SEEK_FWD:
-		if (mpv_active) {
-			mpv_ipc("{\"command\":[\"seek\",10,\"relative\"]}", NULL, 0);
+		if (mpv_active && mpv_ctx) {
+			const char *cmd[] = { "seek", "10", "relative", NULL };
+			mpv_command_async(mpv_ctx, 0, cmd);
 			mpv_pos += 10;
-			zmc_redraw();
+			hud_visible = true;
+			hud_ticks = 35;
+			hud_dirty = true;
+			zmc_present();
 		}
 		break;
 	case ACT_SEEK_PCT:
-		if (mpv_active && mpv_dur > 0.1) {
-			char cmd[96];
-			snprintf(cmd, sizeof(cmd), "{\"command\":[\"seek\",%d,\"absolute-percent\"]}", arg);
-			mpv_ipc(cmd, NULL, 0);
+		if (mpv_active && mpv_ctx && mpv_dur > 0.1) {
+			char pct[16];
+			snprintf(pct, sizeof(pct), "%d", arg);
+			const char *cmd[] = { "seek", pct, "absolute-percent", NULL };
+			mpv_command_async(mpv_ctx, 0, cmd);
 			mpv_pos = mpv_dur * arg / 100.0;
-			zmc_redraw();
+			hud_visible = true;
+			hud_ticks = 35;
+			hud_dirty = true;
+			zmc_present();
 		}
 		break;
 	case ACT_FULLSCREEN:
 		if (mpv_active) {
-			mpv_ipc("{\"command\":[\"cycle\",\"fullscreen\"]}", NULL, 0);
+			mpv_fullscreen = !mpv_fullscreen;
+			hud_visible = true;
+			hud_ticks = 35;
+			hud_dirty = true;
+			zmc_present();
 		} else {
 			activate(ACT_PLAY, 0);
 		}
@@ -981,11 +1091,149 @@ static bool back(void) {
 		return true;
 	}
 	if (zmc.page == PAGE_WATCH) {
+		if (mpv_fullscreen) {
+			mpv_fullscreen = false;
+			hud_visible = true;
+			hud_ticks = 35;
+			hud_dirty = true;
+			zmc_present();
+			return true;
+		}
+		mpv_stop();
 		zmc_go(cur_return_page, -1);
 		return true;
 	}
 	if (zmc.page != PAGE_HOME) {
 		zmc_go(PAGE_HOME, -1);
+		return true;
+	}
+	return false;
+}
+
+static void overlay(int page) {
+	if (page != PAGE_WATCH || !mpv_ctx || !mpv_active) return;
+	if (!mpv_ensure_gl()) return;
+
+	double sx = 0, sy = mpv_fullscreen ? 0 : (watch_stage_y - zmc.scroll);
+	double sw = mpv_fullscreen ? zmc.width : watch_stage_w;
+	double sh = mpv_fullscreen ? zmc.height : watch_stage_h;
+	if (!mpv_fullscreen && (sy + sh <= watch_stage_y || sy >= zmc.height)) return;
+
+	int fw = (int)(sw * zmc.scale);
+	int fh = (int)(sh * zmc.scale);
+	uint64_t uflags = mpv_render_context_update(mpv_gl);
+	if ((uflags & MPV_RENDER_UPDATE_FRAME) || mpv_need_render || fw != mpv_fbo_w || fh != mpv_fbo_h) {
+		mpv_ensure_fbo(fw, fh);
+		mpv_opengl_fbo fbo = { .fbo = (int)mpv_fbo, .w = mpv_fbo_w, .h = mpv_fbo_h, .internal_format = GL_RGBA };
+		int flip_y = 1;
+		mpv_render_param rparams[] = {
+			{ MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
+			{ MPV_RENDER_PARAM_FLIP_Y, &flip_y },
+			{ MPV_RENDER_PARAM_INVALID, NULL },
+		};
+		mpv_render_context_render(mpv_gl, rparams);
+		zmc_gpu_gl_restore();
+		mpv_need_render = false;
+		mpv_has_frame = true;
+	}
+	if (!mpv_has_frame) return;
+
+	if (!mpv_fullscreen) {
+		zmc_gpu_clip(0, watch_stage_y, zmc.width, zmc.height - watch_stage_y);
+	} else {
+		zmc_gpu_rect(0, 0, zmc.width, zmc.height, 0, 0, 0);
+	}
+	double corners[4][3] = {
+		{ sx, sy, 0 },
+		{ sx + sw, sy, 0 },
+		{ sx, sy + sh, 0 },
+		{ sx + sw, sy + sh, 0 },
+	};
+	zmc_gpu_gl_tex((unsigned)mpv_tex, corners, 1.0);
+
+	if (hud_visible) {
+		int hw = (int)(sw * zmc.scale);
+		int hh = (int)(sh * zmc.scale);
+		if (!hud_sf || hud_sf_w != hw || hud_sf_h != hh) {
+			if (hud_sf) cairo_surface_destroy(hud_sf);
+			hud_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, hw, hh);
+			hud_sf_w = hw;
+			hud_sf_h = hh;
+			hud_dirty = true;
+		}
+		if (hud_dirty && hud_sf) {
+			cairo_t *cr = cairo_create(hud_sf);
+			cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+			cairo_set_source_rgba(cr, 0, 0, 0, 0);
+			cairo_paint(cr);
+			cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+			cairo_scale(cr, zmc.scale, zmc.scale);
+			draw_player_hud(cr, 0, 0, sw, sh, false);
+			cairo_destroy(cr);
+			hud_rev++;
+			hud_dirty = false;
+		}
+		if (hud_sf) zmc_gpu_quad(hud_sf, hud_rev, corners, 1.0);
+	} else if (mpv_dur > 0.1) {
+		double frac = mpv_pos / mpv_dur;
+		if (frac < 0) frac = 0;
+		if (frac > 1) frac = 1;
+		double ar = ((zmc.accent >> 16) & 0xff) / 255.0;
+		double ag = ((zmc.accent >> 8) & 0xff) / 255.0;
+		double ab = (zmc.accent & 0xff) / 255.0;
+		zmc_gpu_rect(sx, sy + sh - 3.0, sw * frac, 3.0, ar, ag, ab);
+	}
+	if (!mpv_fullscreen) zmc_gpu_gl_restore();
+}
+
+static bool touch(int phase, int id, double x, double y, uint32_t time) {
+	(void)id; (void)time;
+	if (zmc.page != PAGE_WATCH || !mpv_active || !mpv_has_frame) return false;
+	if (mpv_fullscreen) {
+		if (phase == 0) {
+			touch_down_x = x;
+			touch_down_y = y;
+			return true;
+		}
+		if (phase == 2 && hypot(x - touch_down_x, y - touch_down_y) < 20) {
+			if (!hud_visible) {
+				hud_visible = true;
+				hud_ticks = 35;
+				hud_dirty = true;
+				zmc_present();
+			} else if (y >= zmc.height - 44 && x >= zmc.width - 52) {
+				activate(ACT_FULLSCREEN, 0);
+			} else if (y >= zmc.height - 32 && x < zmc.width - 52) {
+				int pct = (int)(x * 100.0 / (zmc.width - 52.0));
+				if (pct < 0) pct = 0;
+				if (pct > 99) pct = 99;
+				activate(ACT_SEEK_PCT, pct);
+			} else if (fabs(y - zmc.height / 2.0) <= 44) {
+				double cx = zmc.width / 2.0;
+				if (fabs(x - (cx - 64)) <= 32) activate(ACT_SEEK_BACK, 0);
+				else if (fabs(x - cx) <= 36) activate(ACT_PLAY, 0);
+				else if (fabs(x - (cx + 64)) <= 32) activate(ACT_SEEK_FWD, 0);
+				else { hud_visible = false; zmc_present(); }
+			} else {
+				hud_visible = false;
+				zmc_present();
+			}
+		}
+		return true;
+	}
+	double sy = watch_stage_y - zmc.scroll;
+	if (!hud_visible && y >= watch_stage_y && y >= sy && y <= sy + watch_stage_h) {
+		if (phase == 0) {
+			touch_down_x = x;
+			touch_down_y = y;
+			return true;
+		}
+		if (phase == 2 && hypot(x - touch_down_x, y - touch_down_y) < 20) {
+			hud_visible = true;
+			hud_ticks = 35;
+			hud_dirty = true;
+			zmc_present();
+		}
 		return true;
 	}
 	return false;
@@ -1000,12 +1248,20 @@ static const struct zmc_app app = {
 	.text = text,
 	.arrived = arrived,
 	.back = back,
+	.overlay = overlay,
+	.touch = touch,
+	.overlay_above_header = true,
 };
 
 int main(void) {
 	zmc_every(100, tick);
 	spawn_job(JOB_AUTH_STATUS, "auth-status", NULL);
 	int rc = zmc_run(&app, PAGE_HOME);
+	if (mpv_gl) mpv_render_context_free(mpv_gl);
+	if (mpv_ctx) mpv_terminate_destroy(mpv_ctx);
+	if (hud_sf) cairo_surface_destroy(hud_sf);
+	if (mpv_wake_pipe[0] >= 0) close(mpv_wake_pipe[0]);
+	if (mpv_wake_pipe[1] >= 0) close(mpv_wake_pipe[1]);
 	for (int i = 0; i < 4; i++) clear_feed(&feeds[i]);
 	if (active_video.thumb) cairo_surface_destroy(active_video.thumb);
 	return rc;

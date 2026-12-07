@@ -4118,6 +4118,22 @@ void zmc_gpu_rect(double x, double y, double w, double h, double r, double g, do
 	zmg_rect(x, y, w, h, (float)r, (float)g, (float)b);
 }
 
+void zmc_gpu_gl_restore(void) {
+	zmg_gl_restore();
+}
+
+void zmc_gpu_gl_tex(unsigned texture, const double c[4][3], double alpha) {
+	struct zmg_vertex q[4];
+	for (int i = 0; i < 4; i++) {
+		q[i] = (struct zmg_vertex){ (float)c[i][0], (float)c[i][1], (float)c[i][2] };
+	}
+	zmg_gl_tex_draw(texture, q, (float)alpha);
+}
+
+void zmc_gpu_clip(double x, double y, double w, double h) {
+	zmg_clip(x, y, w, h);
+}
+
 void zmc_present(void) {
 	present();
 }

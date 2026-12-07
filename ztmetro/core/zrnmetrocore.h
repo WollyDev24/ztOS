@@ -291,6 +291,9 @@ void *zmc_gpu_dmabuf_import(int w, int h, uint32_t fourcc, uint64_t modifier, in
 		const int *fds, const uint32_t *offsets, const uint32_t *strides);
 void zmc_gpu_dmabuf_free(void *image);
 void zmc_gpu_dmabuf(void *image, const double corners[4][3], double alpha);
+void zmc_gpu_gl_restore(void);
+void zmc_gpu_gl_tex(unsigned texture, const double corners[4][3], double alpha);
+void zmc_gpu_clip(double x, double y, double w, double h);
 void zmc_present(void);
 /* true when frames are drawn on the GPU (an .overlay runs only then) */
 void zmc_gpu_prepare(cairo_surface_t *source, unsigned revision);

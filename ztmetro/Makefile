@@ -111,7 +111,7 @@ gallery/ztgallery: gallery/ztgallery.c $(CORE_DEPS)
 
 # YouTube Metro client: InnerTube + TV code / browser cookie login + mpv playback.
 youtube/ztyoutube: youtube/ztyoutube.c $(CORE_DEPS)
-	$(APP_BUILD) $(shell pkg-config --cflags gdk-pixbuf-2.0) -o $@ youtube/ztyoutube.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gdk-pixbuf-2.0) -lm
+	$(APP_BUILD) $(shell pkg-config --cflags gdk-pixbuf-2.0 mpv) -o $@ youtube/ztyoutube.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gdk-pixbuf-2.0 mpv) -lEGL -lGLESv2 -lm
 
 youtube/ztyoutube-login: youtube/ztyoutube-login.c browser/webview.c browser/webview.h browser/linux-dmabuf-v1-client-protocol.h browser/linux-dmabuf-v1-protocol.c $(CORE_DEPS)
 	$(APP_BUILD) -Ibrowser $(shell pkg-config --cflags $(BROWSER_PKGS)) -o $@ youtube/ztyoutube-login.c browser/webview.c browser/linux-dmabuf-v1-protocol.c $(CORE) $(APP_LIBS) \
