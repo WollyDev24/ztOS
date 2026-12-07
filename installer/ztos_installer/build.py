@@ -741,34 +741,43 @@ umount /data 2>/dev/null || true
 umount /sdcard 2>/dev/null || true
 
 MODE="clean"
-if [ -e /sbin/e2fsck ] || command -v e2fsck >/dev/null 2>&1; then
-    MNT="/tmp/ztos-mnt"
-    mkdir -p "$MNT"
-    if mount -o ro "$P/USERDATA" "$MNT" 2>/dev/null; then
-        if [ -x "$MNT/usr/local/bin/ztmetro" ] && unzip -l "$ZIP" update.tar.gz >/dev/null 2>&1; then
-            ui "----------------------------------------"
-            ui "Existing ztOS installation detected!"
-            ui "  VOL UP (or wait 10s) = Update (Keep Data)"
+ALREADY_MOUNTED=0
+MNT="/tmp/ztos-mnt"
+mkdir -p "$MNT"
+if grep -q " /data " /proc/mounts 2>/dev/null; then
+    ALREADY_MOUNTED=1
+    MNT="/data"
+fi
+if [ "$ALREADY_MOUNTED" = 1 ] || mount -o ro "$P/USERDATA" "$MNT" 2>/dev/null; then
+    if [ -x "$MNT/usr/local/bin/ztmetro" ] && unzip -l "$ZIP" update.tar.gz >/dev/null 2>&1; then
+        ui "----------------------------------------"
+        ui "Existing ztOS installation detected!"
+        ui "  VOL UP (or wait 10s) = Update (Keep Data)"
+        if [ "$ALREADY_MOUNTED" = 0 ]; then
             ui "  VOL DOWN             = Clean Install (WIPE)"
-            ui "----------------------------------------"
-            CHOICE="update"
-            if command -v getevent >/dev/null 2>&1; then
-                KEY=$(timeout 10 sh -c 'getevent -l 2>/dev/null | while read -r line; do case "$line" in *KEY_VOLUMEUP*DOWN*) echo update; break ;; *KEY_VOLUMEDOWN*DOWN*) echo clean; break ;; esac; done' || true)
-                [ -n "$KEY" ] && CHOICE="$KEY"
-            fi
-            MODE="$CHOICE"
         fi
-        umount "$MNT" 2>/dev/null || true
+        ui "----------------------------------------"
+        CHOICE="update"
+        if [ "$ALREADY_MOUNTED" = 0 ] && command -v getevent >/dev/null 2>&1; then
+            KEY=$(timeout 10 sh -c 'getevent -l 2>/dev/null | while read -r line; do case "$line" in *KEY_VOLUMEUP*DOWN*) echo update; break ;; *KEY_VOLUMEDOWN*DOWN*) echo clean; break ;; esac; done' || true)
+            [ -n "$KEY" ] && CHOICE="$KEY"
+        fi
+        MODE="$CHOICE"
+    elif [ "$ALREADY_MOUNTED" = 1 ]; then
+        abort "USERDATA (/data) is busy; move zip to SD/OTG or use adb sideload for clean install."
     fi
+    [ "$ALREADY_MOUNTED" = 0 ] && umount "$MNT" 2>/dev/null || true
 fi
 
 if [ "$MODE" = "update" ]; then
     ui "Updating ztOS in-place (preserving user data)..."
-    e2fsck -pf "$P/USERDATA" 2>/dev/null || true
-    mount -o rw "$P/USERDATA" "$MNT" || abort "Failed mounting USERDATA for update"
-    unzip -p "$ZIP" update.tar.gz | tar -xz -C "$MNT" || {{ umount "$MNT" 2>/dev/null || true; abort "Failed extracting update.tar.gz"; }}
+    if [ "$ALREADY_MOUNTED" = 0 ]; then
+        e2fsck -pf "$P/USERDATA" 2>/dev/null || true
+        mount -o rw "$P/USERDATA" "$MNT" || abort "Failed mounting USERDATA for update"
+    fi
+    unzip -p "$ZIP" update.tar.gz | tar -xz -C "$MNT" || {{ [ "$ALREADY_MOUNTED" = 0 ] && umount "$MNT" 2>/dev/null || true; abort "Failed extracting update.tar.gz"; }}
     sync
-    umount "$MNT" || abort "Failed unmounting USERDATA"
+    [ "$ALREADY_MOUNTED" = 0 ] && {{ umount "$MNT" || abort "Failed unmounting USERDATA"; }}
 else
     ui "Clean install: flashing root filesystem to USERDATA..."
     (
