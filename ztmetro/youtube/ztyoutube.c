@@ -313,6 +313,7 @@ static bool mpv_ensure_init(void) {
 	mpv_ctx = mpv_create();
 	if (!mpv_ctx) return false;
 	mpv_set_option_string(mpv_ctx, "vo", "libmpv");
+	mpv_set_option_string(mpv_ctx, "profile", "fast");
 	mpv_set_option_string(mpv_ctx, "hwdec", "auto-safe");
 	mpv_set_option_string(mpv_ctx, "ao", "pipewire,pulse,alsa");
 	mpv_set_option_string(mpv_ctx, "ytdl", "no");
@@ -320,6 +321,7 @@ static bool mpv_ensure_init(void) {
 	mpv_set_option_string(mpv_ctx, "cache", "yes");
 	mpv_set_option_string(mpv_ctx, "demuxer-max-bytes", "32M");
 	mpv_set_option_string(mpv_ctx, "framedrop", "vo");
+	mpv_set_option_string(mpv_ctx, "vd-lavc-fast", "yes");
 	mpv_set_option_string(mpv_ctx, "vd-lavc-threads", "4");
 	if (mpv_initialize(mpv_ctx) < 0) {
 		mpv_terminate_destroy(mpv_ctx);
@@ -601,7 +603,7 @@ static void tick(void) {
 				mpv_pos = pos;
 				mpv_dur = dur;
 				mpv_paused = paused;
-				hud_dirty = true;
+				if (hud_visible) hud_dirty = true;
 				if (mpv_has_frame) zmc_present();
 				else zmc_redraw();
 			}
@@ -1119,16 +1121,19 @@ static void overlay(int page) {
 	double sh = mpv_fullscreen ? zmc.height : watch_stage_h;
 	if (!mpv_fullscreen && (sy + sh <= watch_stage_y || sy >= zmc.height)) return;
 
-	int fw = (int)(sw * zmc.scale);
-	int fh = (int)(sh * zmc.scale);
+	int fw = mpv_fullscreen ? 1280 : 854;
+	int fh = mpv_fullscreen ? (int)(1280.0 * sh / sw) : (int)(854.0 * sh / sw);
+	if (fh < 64) fh = 64;
 	uint64_t uflags = mpv_render_context_update(mpv_gl);
 	if ((uflags & MPV_RENDER_UPDATE_FRAME) || mpv_need_render || fw != mpv_fbo_w || fh != mpv_fbo_h) {
 		mpv_ensure_fbo(fw, fh);
 		mpv_opengl_fbo fbo = { .fbo = (int)mpv_fbo, .w = mpv_fbo_w, .h = mpv_fbo_h, .internal_format = GL_RGBA };
 		int flip_y = 1;
+		int no_block = 0;
 		mpv_render_param rparams[] = {
 			{ MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
 			{ MPV_RENDER_PARAM_FLIP_Y, &flip_y },
+			{ MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &no_block },
 			{ MPV_RENDER_PARAM_INVALID, NULL },
 		};
 		mpv_render_context_render(mpv_gl, rparams);
@@ -1152,8 +1157,8 @@ static void overlay(int page) {
 	zmc_gpu_gl_tex((unsigned)mpv_tex, corners, 1.0);
 
 	if (hud_visible) {
-		int hw = (int)(sw * zmc.scale);
-		int hh = (int)(sh * zmc.scale);
+		int hw = (int)sw;
+		int hh = (int)sh;
 		if (!hud_sf || hud_sf_w != hw || hud_sf_h != hh) {
 			if (hud_sf) cairo_surface_destroy(hud_sf);
 			hud_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, hw, hh);
@@ -1167,7 +1172,6 @@ static void overlay(int page) {
 			cairo_set_source_rgba(cr, 0, 0, 0, 0);
 			cairo_paint(cr);
 			cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-			cairo_scale(cr, zmc.scale, zmc.scale);
 			draw_player_hud(cr, 0, 0, sw, sh, false);
 			cairo_destroy(cr);
 			hud_rev++;
