@@ -1328,7 +1328,7 @@ static void apply(void) {
 		 * an idle rate) and 400 MHz, and capped at 19.2 every frame took
 		 * 150-240 ms; the S9's Mali steps all clear a quarter of its top */
 		long rest = table[0];
-		for (int i = 0; i < n && rest < top / 4; i++)
+		for (int i = 0; i < n && rest < (top * 3) / 5; i++)
 			rest = table[i];
 		long max = idle0 ? rest : profile == POWERSAVE ? capped(table, n, 0.8) : top;
 		if (power_level >= 4 && max > capped(table, n, 0.6))

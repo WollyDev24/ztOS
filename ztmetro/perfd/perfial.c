@@ -1,6 +1,7 @@
 /* perfial: see perfial.h */
 #include "perfial.h"
 
+#include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,7 +119,17 @@ bool perfial_celsius(void)
 
 const char *perfial_gpu(void)
 {
-	return ial.loaded && ial.gpu[0] ? ial.gpu : S9_GPU;
+	if (ial.loaded && ial.gpu[0]) return ial.gpu;
+	static char probed[192];
+	if (!probed[0]) {
+		glob_t g;
+		if (glob("/sys/class/devfreq/*.gpu", 0, NULL, &g) == 0) {
+			if (g.gl_pathc > 0) snprintf(probed, sizeof(probed), "%s", g.gl_pathv[0]);
+			globfree(&g);
+		}
+		if (!probed[0]) snprintf(probed, sizeof(probed), "%s", S9_GPU);
+	}
+	return probed;
 }
 
 const char *perfial_battery_current(void)
