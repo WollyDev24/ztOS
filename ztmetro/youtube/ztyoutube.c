@@ -126,6 +126,7 @@ static double watch_stage_w = 480;
 static double watch_stage_h = 270;
 static double touch_down_x, touch_down_y;
 static double touch_last_x, touch_last_y;
+static uint32_t touch_down_ms;
 static bool touch_stage_own;
 
 /* active async backend job */
@@ -1377,6 +1378,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		if (phase == 0) {
 			touch_down_x = touch_last_x = lx;
 			touch_down_y = touch_last_y = ly;
+			touch_down_ms = time;
 			return true;
 		}
 		if (phase == 1) {
@@ -1384,7 +1386,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 			touch_last_y = ly;
 			return true;
 		}
-		if (phase == 2 && hypot(touch_last_x - touch_down_x, touch_last_y - touch_down_y) < 20) {
+		if (phase == 2 && (time - touch_down_ms >= 25) && hypot(touch_last_x - touch_down_x, touch_last_y - touch_down_y) < 20) {
 			double tx = touch_last_x, ty = touch_last_y;
 			if (!hud_visible) {
 				hud_visible = true;
@@ -1416,6 +1418,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		touch_stage_own = true;
 		touch_down_x = touch_last_x = x;
 		touch_down_y = touch_last_y = y;
+		touch_down_ms = time;
 		return true;
 	}
 	if (touch_stage_own) {
@@ -1423,7 +1426,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 			touch_last_x = x;
 			touch_last_y = y;
 		} else {
-			if (phase == 2 && hypot(touch_last_x - touch_down_x, touch_last_y - touch_down_y) < 20) {
+			if (phase == 2 && (time - touch_down_ms >= 25) && hypot(touch_last_x - touch_down_x, touch_last_y - touch_down_y) < 20) {
 				hud_visible = true;
 				hud_ticks = 35;
 				hud_dirty = true;
