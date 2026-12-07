@@ -13,6 +13,8 @@ ExecStart=/usr/local/sbin/zboot-usb-gadget
 # Disarm the boot stage's deadman: USB is up, so this boot can be reached and
 # does not need to be reset. A boot that never gets here still resets.
 ExecStartPost=/usr/bin/touch /run/zboot.hold
+ExecStop=/bin/sh -c 'echo "" > /sys/kernel/config/usb_gadget/zboot/UDC 2>/dev/null || true; pkill -9 -x umtprd 2>/dev/null || true'
+TimeoutStopSec=2
 
 [Install]
 WantedBy=multi-user.target
