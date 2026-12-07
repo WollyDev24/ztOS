@@ -370,9 +370,16 @@ static long wd_call_next(void) {
 	return -1;
 }
 
+static bool other_audio;
+static long other_audio_until;
+
 /* Which apps have a stream that is playing (or recording) now. */
 static void audio_scan(void) {
 	wd_mic = wd_out = false;
+	if (other_audio) {
+		other_audio = false;
+		other_audio_until = now_ms() + AUDIO_HOLD_MS;
+	}
     if (waydroid.audio) {
         waydroid.audio = false;
         waydroid.audio_until = now_ms() + AUDIO_HOLD_MS;
@@ -421,11 +428,23 @@ static void audio_scan(void) {
 					wd_out = true;
 				}
 			}
+			if (k == 0 && strstr(obj, "\"corked\":false")) {
+				other_audio = true;
+				other_audio_until = 0;
+			}
 			if (strstr(obj, "\"corked\":false") && pidkey) {
 				struct app *a = app_holding(atoi(pidkey + 26));
 				if (a) {
 					a->audio = true;
 					a->audio_until = 0;
+				}
+			} else if (k == 0 && strstr(obj, "\"corked\":false") &&
+				   strstr(obj, "\"application.name\":\"mpv\"")) {
+				for (int i = 0; i < n_apps; i++) {
+					if (strstr(apps[i].id, "music") || strstr(apps[i].id, "youtube")) {
+						apps[i].audio = true;
+						apps[i].audio_until = 0;
+					}
 				}
 			}
 			if (next) {
@@ -602,6 +621,7 @@ int tickle_background_count(void) { return bg_count(); }
 /* Something is playing (or just stopped): an app's stream, or Android's */
 bool tickle_audio_playing(void) {
 	long now = now_ms();
+	if (other_audio || now < other_audio_until) return true;
 	if (waydroid.audio || now < waydroid.audio_until) return true;
 	for (int i = 0; i < n_apps; i++)
 		if (apps[i].audio || now < apps[i].audio_until) return true;
