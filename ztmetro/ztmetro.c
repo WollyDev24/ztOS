@@ -547,7 +547,7 @@ struct touch_point {
 	float page0;
 	float vx, vy;		/* how fast the finger is going, points per ms */
 	double lx, ly;
-	uint32_t t_last, down_ms;
+	uint32_t t_last, down_ms, tap_ms;
 	bool holding;		/* it has hold of the scrolling */
 	double rs_t[2], rs_c[2];	/* its last two positions along the scroll and when (ms): */
 	int rs_n;		/* touch_resample's, how many of them there are */
@@ -16690,6 +16690,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 	p->px0 = p->px = px;
 	p->py0 = p->py = py;
 	p->scroll0 = server->scroll;
+	p->tap_ms = time;
 	if (server->show_touches) {
 		damage(server);
 	}
@@ -17591,6 +17592,9 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 	if (!p) {
 		return;
 	}
+	if (!cancelled && p->role != ROLE_KEY && !p->moved && (time - p->tap_ms) < 25) {
+		cancelled = true;
+	}
 	switch (p->role) {
 	case ROLE_DESK_DIV:
 		desk_touch_end(server, p, time);
@@ -17971,6 +17975,15 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 		}
 		break;
 	case ROLE_CLIENT:
+		if (cancelled && server->shown && server->shown->mapped) {
+			struct wlr_surface *surface = server->shown->xdg_toplevel->base->surface;
+			struct wlr_seat_client *client = wlr_seat_client_for_wl_client(server->seat,
+				wl_resource_get_client(surface->resource));
+			if (client) {
+				wlr_seat_touch_notify_cancel(server->seat, client);
+				break;
+			}
+		}
 		wlr_seat_touch_notify_up(server->seat, time, id);
 		wlr_seat_touch_notify_frame(server->seat);
 		break;
