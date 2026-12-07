@@ -123,6 +123,8 @@ static double watch_stage_y = 128;
 static double watch_stage_w = 480;
 static double watch_stage_h = 270;
 static double touch_down_x, touch_down_y;
+static double touch_last_x, touch_last_y;
+static bool touch_stage_own;
 
 /* active async backend job */
 static enum job_kind cur_job;
@@ -1242,7 +1244,10 @@ static void overlay(int page) {
 
 static bool touch(int phase, int id, double x, double y, uint32_t time) {
 	(void)id; (void)time;
-	if (zmc.page != PAGE_WATCH || !mpv_active || !mpv_has_frame) return false;
+	if (zmc.page != PAGE_WATCH || !mpv_active || !mpv_has_frame) {
+		touch_stage_own = false;
+		return false;
+	}
 	if (mpv_fullscreen) {
 		bool rot = !zmc_landscape();
 		double lx = rot ? y : x;
@@ -1250,28 +1255,34 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		double lw = rot ? zmc.height : zmc.width;
 		double lh = rot ? zmc.width : zmc.height;
 		if (phase == 0) {
-			touch_down_x = lx;
-			touch_down_y = ly;
+			touch_down_x = touch_last_x = lx;
+			touch_down_y = touch_last_y = ly;
 			return true;
 		}
-		if (phase == 2 && hypot(lx - touch_down_x, ly - touch_down_y) < 20) {
+		if (phase == 1) {
+			touch_last_x = lx;
+			touch_last_y = ly;
+			return true;
+		}
+		if (phase == 2 && hypot(touch_last_x - touch_down_x, touch_last_y - touch_down_y) < 20) {
+			double tx = touch_last_x, ty = touch_last_y;
 			if (!hud_visible) {
 				hud_visible = true;
 				hud_ticks = 35;
 				hud_dirty = true;
 				zmc_present();
-			} else if (ly >= lh - 44 && lx >= lw - 52) {
+			} else if (ty >= lh - 44 && tx >= lw - 52) {
 				activate(ACT_FULLSCREEN, 0);
-			} else if (ly >= lh - 32 && lx < lw - 52) {
-				int pct = (int)(lx * 100.0 / (lw - 52.0));
+			} else if (ty >= lh - 32 && tx < lw - 52) {
+				int pct = (int)(tx * 100.0 / (lw - 52.0));
 				if (pct < 0) pct = 0;
 				if (pct > 99) pct = 99;
 				activate(ACT_SEEK_PCT, pct);
-			} else if (fabs(ly - lh / 2.0) <= 44) {
+			} else if (fabs(ty - lh / 2.0) <= 44) {
 				double cx = lw / 2.0;
-				if (fabs(lx - (cx - 64)) <= 32) activate(ACT_SEEK_BACK, 0);
-				else if (fabs(lx - cx) <= 36) activate(ACT_PLAY, 0);
-				else if (fabs(lx - (cx + 64)) <= 32) activate(ACT_SEEK_FWD, 0);
+				if (fabs(tx - (cx - 64)) <= 32) activate(ACT_SEEK_BACK, 0);
+				else if (fabs(tx - cx) <= 36) activate(ACT_PLAY, 0);
+				else if (fabs(tx - (cx + 64)) <= 32) activate(ACT_SEEK_FWD, 0);
 				else { hud_visible = false; zmc_present(); }
 			} else {
 				hud_visible = false;
@@ -1281,17 +1292,24 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		return true;
 	}
 	double sy = watch_stage_y - zmc.scroll;
-	if (!hud_visible && y >= watch_stage_y && y >= sy && y <= sy + watch_stage_h) {
-		if (phase == 0) {
-			touch_down_x = x;
-			touch_down_y = y;
-			return true;
-		}
-		if (phase == 2 && hypot(x - touch_down_x, y - touch_down_y) < 20) {
-			hud_visible = true;
-			hud_ticks = 35;
-			hud_dirty = true;
-			zmc_present();
+	if (phase == 0 && !hud_visible && y >= watch_stage_y && y >= sy && y <= sy + watch_stage_h) {
+		touch_stage_own = true;
+		touch_down_x = touch_last_x = x;
+		touch_down_y = touch_last_y = y;
+		return true;
+	}
+	if (touch_stage_own) {
+		if (phase == 1) {
+			touch_last_x = x;
+			touch_last_y = y;
+		} else {
+			if (phase == 2 && hypot(touch_last_x - touch_down_x, touch_last_y - touch_down_y) < 20) {
+				hud_visible = true;
+				hud_ticks = 35;
+				hud_dirty = true;
+				zmc_present();
+			}
+			touch_stage_own = false;
 		}
 		return true;
 	}
