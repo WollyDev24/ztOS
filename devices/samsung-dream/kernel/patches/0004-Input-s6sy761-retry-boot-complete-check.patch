@@ -1,3 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ztOS <ztos@localhost>
+Date: Sun, 6 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Input: s6sy761: retry boot complete, charger mode, and noise filter
+
 diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
 index 899c179fb..6bd8aa077 100644
 --- a/drivers/input/touchscreen/s6sy761.c
@@ -79,14 +84,15 @@ index 899c179fb..6bd8aa077 100644
  	input_sync(sdata->input);
  }
  
-@@ -180,6 +216,12 @@ static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
+@@ -180,6 +216,13 @@ static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
  	tid = ((event[0] & S6SY761_MASK_TID) >> 2) - 1;
  	touch_state = (event[0] & S6SY761_MASK_TOUCH_STATE) >> 6;
  
-+	/* Ignore hover events (touch_type == 1) so they do not register as taps */
++	/* Ignore non-finger (hover/palm/wet) or zero-area/pressure noise events */
 +	if (touch_state != S6SY761_TS_RELEASE &&
-+	    ((((event[6] & S6SY761_MASK_TOUCH_TYPE) >> 4) |
-+	      ((event[7] & S6SY761_MASK_TOUCH_TYPE) >> 6)) == 1))
++	    (((((event[6] & S6SY761_MASK_TOUCH_TYPE) >> 4) |
++	       ((event[7] & S6SY761_MASK_TOUCH_TYPE) >> 6)) != 0) ||
++	     event[4] == 0 || (event[6] & S6SY761_MASK_Z) == 0))
 +		return;
 +
  	switch (touch_state) {
