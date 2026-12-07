@@ -23826,7 +23826,7 @@ static void render_frame(struct zt_server *server) {
 		}
 		status_bar_draw(server, bar_angle);	/* (its glyphs turned in place when turned) */
 	}
-	if (server->charging && server->plug_layer.tex && !retro_on(server)) {
+	if (server->charging && server->plug_layer.tex && !retro_on(server) && !server->bars_hidden) {
 		float a = server->battery_full ? 1.0f : server->st_plug;
 		if (a > 0.5f) {
 			plug_draw(server, bar_angle);

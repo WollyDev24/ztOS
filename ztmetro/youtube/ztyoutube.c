@@ -118,6 +118,9 @@ static cairo_surface_t *hud_sf;
 static unsigned hud_rev;
 static int hud_sf_w;
 static int hud_sf_h;
+static cairo_surface_t *time_sf;
+static unsigned time_rev;
+static bool time_dirty = true;
 
 static double watch_stage_y = 128;
 static double watch_stage_w = 480;
@@ -625,11 +628,17 @@ static void tick(void) {
 			mpv_get_property(mpv_ctx, "time-pos", MPV_FORMAT_DOUBLE, &pos);
 			mpv_get_property(mpv_ctx, "duration", MPV_FORMAT_DOUBLE, &dur);
 			bool paused = (pflag != 0);
-			if ((int)pos != (int)mpv_pos || (int)dur != (int)mpv_dur || paused != mpv_paused) {
+			if (paused != mpv_paused) {
+				mpv_paused = paused;
+				hud_dirty = true;
+			}
+			if ((int)pos != (int)mpv_pos || (int)dur != (int)mpv_dur) {
 				mpv_pos = pos;
 				mpv_dur = dur;
-				mpv_paused = paused;
-				if (hud_visible) hud_dirty = true;
+				time_dirty = true;
+				if (mpv_has_frame) zmc_present();
+				else zmc_redraw();
+			} else if (hud_dirty) {
 				if (mpv_has_frame) zmc_present();
 				else zmc_redraw();
 			}
@@ -753,18 +762,20 @@ static void draw_player_hud(cairo_t *cr, double sx, double sy, double vw, double
 	zmc_text(cr, "+10", "Segoe UI Semibold", 12, cx + gap - 12, cy - 8, 0);
 	if (add_hits) zmc_add_hit(cx + gap - side_r - 6, cy - side_r - 6, 2 * (side_r + 6), 2 * (side_r + 6), ACT_SEEK_FWD, 0);
 
-	/* bottom timecode + fullscreen icon */
-	char tcode[64];
-	int ipos = (int)mpv_pos, idur = (int)mpv_dur;
-	if (mpv_active && idur > 0) {
-		snprintf(tcode, sizeof(tcode), "%d:%02d / %d:%02d", ipos / 60, ipos % 60, idur / 60, idur % 60);
-	} else if (v->duration[0]) {
-		snprintf(tcode, sizeof(tcode), "0:00 / %s", v->duration);
-	} else {
-		snprintf(tcode, sizeof(tcode), "0:00");
+	if (add_hits) {
+		/* bottom timecode + fullscreen icon (overlay draws live time_sf & progress bar) */
+		char tcode[64];
+		int ipos = (int)mpv_pos, idur = (int)mpv_dur;
+		if (mpv_active && idur > 0) {
+			snprintf(tcode, sizeof(tcode), "%d:%02d / %d:%02d", ipos / 60, ipos % 60, idur / 60, idur % 60);
+		} else if (v->duration[0]) {
+			snprintf(tcode, sizeof(tcode), "0:00 / %s", v->duration);
+		} else {
+			snprintf(tcode, sizeof(tcode), "0:00");
+		}
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_text(cr, tcode, "Segoe UI Semibold", 12, sx + 12, sy + vh - 28, 0);
 	}
-	cairo_set_source_rgb(cr, 1, 1, 1);
-	zmc_text(cr, tcode, "Segoe UI Semibold", 12, sx + 12, sy + vh - 28, 0);
 
 	/* fullscreen corner icon */
 	double fx = sx + vw - 28, fy = sy + vh - 26;
@@ -774,25 +785,24 @@ static void draw_player_hud(cairo_t *cr, double sx, double sy, double vw, double
 	cairo_move_to(cr, fx, fy + 11); cairo_line_to(cr, fx, fy + 16); cairo_line_to(cr, fx + 5, fy + 16);
 	cairo_move_to(cr, fx + 11, fy + 16); cairo_line_to(cr, fx + 16, fy + 16); cairo_line_to(cr, fx + 16, fy + 11);
 	cairo_stroke(cr);
-	if (add_hits) zmc_add_hit(sx + vw - 48, sy + vh - 40, 48, 36, ACT_FULLSCREEN, 0);
-
-	/* Metro accent progress bar at bottom of stage (tap to seek) */
-	double bar_h = 4.0;
-	double bar_y = sy + vh - bar_h;
-	cairo_set_source_rgba(cr, 1, 1, 1, 0.30);
-	cairo_rectangle(cr, sx, bar_y, vw, bar_h);
-	cairo_fill(cr);
-	double frac = (mpv_active && mpv_dur > 0.1) ? (mpv_pos / mpv_dur) : 0.0;
-	if (frac < 0) frac = 0;
-	if (frac > 1) frac = 1;
-	zmc_accent(cr);
-	cairo_rectangle(cr, sx, bar_y, vw * frac, bar_h);
-	cairo_fill(cr);
-	if (mpv_active && mpv_dur > 0.1) {
-		cairo_arc(cr, sx + vw * frac, bar_y + bar_h / 2.0, 6.0, 0, 2 * M_PI);
-		cairo_fill(cr);
-	}
 	if (add_hits) {
+		zmc_add_hit(sx + vw - 48, sy + vh - 40, 48, 36, ACT_FULLSCREEN, 0);
+		/* Metro accent progress bar at bottom of stage (tap to seek) */
+		double bar_h = 4.0;
+		double bar_y = sy + vh - bar_h;
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.30);
+		cairo_rectangle(cr, sx, bar_y, vw, bar_h);
+		cairo_fill(cr);
+		double frac = (mpv_active && mpv_dur > 0.1) ? (mpv_pos / mpv_dur) : 0.0;
+		if (frac < 0) frac = 0;
+		if (frac > 1) frac = 1;
+		zmc_accent(cr);
+		cairo_rectangle(cr, sx, bar_y, vw * frac, bar_h);
+		cairo_fill(cr);
+		if (mpv_active && mpv_dur > 0.1) {
+			cairo_arc(cr, sx + vw * frac, bar_y + bar_h / 2.0, 6.0, 0, 2 * M_PI);
+			cairo_fill(cr);
+		}
 		for (int s = 0; s < 10; s++) {
 			double rx = sx + (vw - 48.0) * s / 10.0;
 			double rw = (vw - 48.0) / 10.0;
@@ -1212,8 +1222,10 @@ static void overlay(int page) {
 	zmc_gpu_gl_tex((unsigned)mpv_tex, vcorners, 1.0);
 
 	if (hud_visible) {
-		int hw = (int)sw;
-		int hh = (int)sh;
+		int hw = (int)(sw * 0.5);
+		int hh = (int)(sh * 0.5);
+		if (hw < 64) hw = 64;
+		if (hh < 64) hh = 64;
 		if (!hud_sf || hud_sf_w != hw || hud_sf_h != hh) {
 			if (hud_sf) cairo_surface_destroy(hud_sf);
 			hud_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, hw, hh);
@@ -1227,12 +1239,52 @@ static void overlay(int page) {
 			cairo_set_source_rgba(cr, 0, 0, 0, 0);
 			cairo_paint(cr);
 			cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+			cairo_scale(cr, (double)hw / sw, (double)hh / sh);
 			draw_player_hud(cr, 0, 0, sw, sh, false);
 			cairo_destroy(cr);
 			hud_rev++;
 			hud_dirty = false;
 		}
 		if (hud_sf) zmc_gpu_quad(hud_sf, hud_rev, hcorners, 1.0);
+
+		if (!time_sf) {
+			time_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 140, 24);
+			time_dirty = true;
+		}
+		if (time_dirty && time_sf) {
+			char tcode[64];
+			int ipos = (int)mpv_pos, idur = (int)mpv_dur;
+			if (mpv_active && idur > 0) snprintf(tcode, sizeof(tcode), "%d:%02d / %d:%02d", ipos / 60, ipos % 60, idur / 60, idur % 60);
+			else snprintf(tcode, sizeof(tcode), "%d:%02d", ipos / 60, ipos % 60);
+			cairo_t *cr = cairo_create(time_sf);
+			cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+			cairo_set_source_rgba(cr, 0, 0, 0, 0);
+			cairo_paint(cr);
+			cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			zmc_text(cr, tcode, "Segoe UI Semibold", 12, 0, 2, 0);
+			cairo_destroy(cr);
+			time_rev++;
+			time_dirty = false;
+		}
+		if (time_sf) {
+			double tcorners[4][3];
+			make_quad(sx + 12, sy + sh - 30, 140, 24, rot, tcorners);
+			zmc_gpu_quad(time_sf, time_rev, tcorners, 1.0);
+		}
+		double frac = (mpv_active && mpv_dur > 0.1) ? (mpv_pos / mpv_dur) : 0.0;
+		if (frac < 0) frac = 0;
+		if (frac > 1) frac = 1;
+		double ar = ((zmc.accent >> 16) & 0xff) / 255.0;
+		double ag = ((zmc.accent >> 8) & 0xff) / 255.0;
+		double ab = (zmc.accent & 0xff) / 255.0;
+		if (rot) {
+			zmc_gpu_rect(0, 0, 4.0, sw, 0.25, 0.25, 0.25);
+			zmc_gpu_rect(0, 0, 4.0, sw * frac, ar, ag, ab);
+		} else {
+			zmc_gpu_rect(sx, sy + sh - 4.0, sw, 4.0, 0.25, 0.25, 0.25);
+			zmc_gpu_rect(sx, sy + sh - 4.0, sw * frac, 4.0, ar, ag, ab);
+		}
 	} else if (mpv_dur > 0.1) {
 		double frac = mpv_pos / mpv_dur;
 		if (frac < 0) frac = 0;
@@ -1343,6 +1395,7 @@ int main(void) {
 	if (mpv_gl) mpv_render_context_free(mpv_gl);
 	if (mpv_ctx) mpv_terminate_destroy(mpv_ctx);
 	if (hud_sf) cairo_surface_destroy(hud_sf);
+	if (time_sf) cairo_surface_destroy(time_sf);
 	if (mpv_wake_pipe[0] >= 0) close(mpv_wake_pipe[0]);
 	if (mpv_wake_pipe[1] >= 0) close(mpv_wake_pipe[1]);
 	for (int i = 0; i < 4; i++) clear_feed(&feeds[i]);
