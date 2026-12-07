@@ -116,8 +116,7 @@ static bool hud_dirty = true;
 static int hud_ticks;
 static cairo_surface_t *hud_sf;
 static unsigned hud_rev;
-static int hud_sf_w;
-static int hud_sf_h;
+static cairo_surface_t *fs_sf;
 static cairo_surface_t *time_sf;
 static unsigned time_rev;
 static bool time_dirty = true;
@@ -1216,21 +1215,13 @@ static void overlay(int page) {
 	} else {
 		zmc_gpu_rect(0, 0, zmc.width, zmc.height, 0, 0, 0);
 	}
-	double vcorners[4][3], hcorners[4][3];
+	double vcorners[4][3];
 	make_quad(sx + ox, sy + oy, vid_w, vid_h, rot, vcorners);
-	make_quad(sx, sy, sw, sh, rot, hcorners);
 	zmc_gpu_gl_tex((unsigned)mpv_tex, vcorners, 1.0);
 
 	if (hud_visible) {
-		int hw = (int)(sw * 0.5);
-		int hh = (int)(sh * 0.5);
-		if (hw < 64) hw = 64;
-		if (hh < 64) hh = 64;
-		if (!hud_sf || hud_sf_w != hw || hud_sf_h != hh) {
-			if (hud_sf) cairo_surface_destroy(hud_sf);
-			hud_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, hw, hh);
-			hud_sf_w = hw;
-			hud_sf_h = hh;
+		if (!hud_sf) {
+			hud_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 400, 144);
 			hud_dirty = true;
 		}
 		if (hud_dirty && hud_sf) {
@@ -1239,16 +1230,84 @@ static void overlay(int page) {
 			cairo_set_source_rgba(cr, 0, 0, 0, 0);
 			cairo_paint(cr);
 			cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-			cairo_scale(cr, (double)hw / sw, (double)hh / sh);
-			draw_player_hud(cr, 0, 0, sw, sh, false);
+			cairo_scale(cr, 2.0, 2.0);
+			double cx = 100.0, cy = 36.0, main_r = 28.0, side_r = 20.0, gap = 64.0;
+			/* -10s */
+			cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
+			cairo_arc(cr, cx - gap, cy, side_r, 0, 2 * M_PI);
+			cairo_fill(cr);
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			cairo_set_line_width(cr, 2.0);
+			cairo_arc(cr, cx - gap, cy, side_r, 0, 2 * M_PI);
+			cairo_stroke(cr);
+			zmc_text(cr, "-10", "Segoe UI Semibold", 12, cx - gap - 11, cy - 8, 0);
+			/* Play / Pause */
+			cairo_set_source_rgba(cr, 0, 0, 0, 0.65);
+			cairo_arc(cr, cx, cy, main_r, 0, 2 * M_PI);
+			cairo_fill(cr);
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			cairo_set_line_width(cr, 2.5);
+			cairo_arc(cr, cx, cy, main_r, 0, 2 * M_PI);
+			cairo_stroke(cr);
+			if (mpv_active && !mpv_paused) {
+				cairo_rectangle(cr, cx - 8, cy - 11, 5, 22);
+				cairo_rectangle(cr, cx + 3, cy - 11, 5, 22);
+				cairo_fill(cr);
+			} else {
+				cairo_move_to(cr, cx - 7, cy - 12);
+				cairo_line_to(cr, cx + 13, cy);
+				cairo_line_to(cr, cx - 7, cy + 12);
+				cairo_close_path(cr);
+				cairo_fill(cr);
+			}
+			/* +10s */
+			cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
+			cairo_arc(cr, cx + gap, cy, side_r, 0, 2 * M_PI);
+			cairo_fill(cr);
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			cairo_set_line_width(cr, 2.0);
+			cairo_arc(cr, cx + gap, cy, side_r, 0, 2 * M_PI);
+			cairo_stroke(cr);
+			zmc_text(cr, "+10", "Segoe UI Semibold", 12, cx + gap - 12, cy - 8, 0);
 			cairo_destroy(cr);
 			hud_rev++;
 			hud_dirty = false;
 		}
-		if (hud_sf) zmc_gpu_quad(hud_sf, hud_rev, hcorners, 1.0);
-
+		if (hud_sf) {
+			double trc[4][3];
+			make_quad(sx + (sw - 200.0) / 2.0, sy + (sh - 72.0) / 2.0, 200.0, 72.0, rot, trc);
+			zmc_gpu_quad(hud_sf, hud_rev, trc, 1.0);
+		}
+		if (!fs_sf) {
+			fs_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 72, 72);
+			if (fs_sf) {
+				cairo_t *cr = cairo_create(fs_sf);
+				cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+				cairo_set_source_rgba(cr, 0, 0, 0, 0);
+				cairo_paint(cr);
+				cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+				cairo_scale(cr, 2.0, 2.0);
+				cairo_set_source_rgba(cr, 0, 0, 0, 0.50);
+				cairo_rectangle(cr, 4, 4, 28, 28);
+				cairo_fill(cr);
+				cairo_set_source_rgb(cr, 1, 1, 1);
+				cairo_set_line_width(cr, 2.0);
+				double fx = 10, fy = 10;
+				cairo_move_to(cr, fx, fy + 5); cairo_line_to(cr, fx, fy); cairo_line_to(cr, fx + 5, fy);
+				cairo_move_to(cr, fx + 11, fy); cairo_line_to(cr, fx + 16, fy); cairo_line_to(cr, fx + 16, fy + 5);
+				cairo_move_to(cr, fx, fy + 11); cairo_line_to(cr, fx, fy + 16); cairo_line_to(cr, fx + 5, fy + 16);
+				cairo_move_to(cr, fx + 11, fy + 16); cairo_line_to(cr, fx + 16, fy + 16); cairo_line_to(cr, fx + 16, fy + 11);
+				cairo_stroke(cr);
+				cairo_destroy(cr);
+			}
+		}
+		if (fs_sf) {
+			double fsc[4][3];
+			make_quad(sx + sw - 38.0, sy + sh - 38.0, 36.0, 36.0, rot, fsc);
+			zmc_gpu_quad(fs_sf, 1, fsc, 1.0);
+		}
 		if (!time_sf) {
-			time_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 140, 24);
+			time_sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 280, 48);
 			time_dirty = true;
 		}
 		if (time_dirty && time_sf) {
@@ -1261,8 +1320,12 @@ static void overlay(int page) {
 			cairo_set_source_rgba(cr, 0, 0, 0, 0);
 			cairo_paint(cr);
 			cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+			cairo_scale(cr, 2.0, 2.0);
+			cairo_set_source_rgba(cr, 0, 0, 0, 0.50);
+			cairo_rectangle(cr, 0, 0, 112, 22);
+			cairo_fill(cr);
 			cairo_set_source_rgb(cr, 1, 1, 1);
-			zmc_text(cr, tcode, "Segoe UI Semibold", 12, 0, 2, 0);
+			zmc_text(cr, tcode, "Segoe UI Semibold", 12, 6, 3, 0);
 			cairo_destroy(cr);
 			time_rev++;
 			time_dirty = false;
@@ -1395,6 +1458,7 @@ int main(void) {
 	if (mpv_gl) mpv_render_context_free(mpv_gl);
 	if (mpv_ctx) mpv_terminate_destroy(mpv_ctx);
 	if (hud_sf) cairo_surface_destroy(hud_sf);
+	if (fs_sf) cairo_surface_destroy(fs_sf);
 	if (time_sf) cairo_surface_destroy(time_sf);
 	if (mpv_wake_pipe[0] >= 0) close(mpv_wake_pipe[0]);
 	if (mpv_wake_pipe[1] >= 0) close(mpv_wake_pipe[1]);
