@@ -661,6 +661,9 @@ def make_twrp_zip(s: Settings) -> Path:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+    for p in list(upd_stage.rglob("*")):
+        if p.is_symlink() and os.readlink(p).startswith("/"):
+            p.unlink()
     has_update_tar = any(upd_stage.rglob("*"))
     if has_update_tar:
         subprocess.run(["tar", "-czf", str(update_tar), "-C", str(upd_stage), "."], check=True)
@@ -721,7 +724,7 @@ OUTFD="$2"
 ZIP="$3"
 
 ui() {{
-    printf 'ui_print %s\\nui_print\\n' "$1" >&"$OUTFD"
+    printf 'ui_print %s\\nui_print\\n' "$1" > "/proc/self/fd/$OUTFD"
 }}
 abort() {{
     ui "ERROR: $1"
