@@ -637,6 +637,7 @@ struct zt_server {
 	float shade_scale, shade_dim, recede;
 	bool recede_on;
 	bool frame_ident;	/* the frame is the identity (upright): nothing is multiplied in */
+	bool bars_hidden;	/* fullscreen app asked to hide status & nav bars */
 	float frame[16];	/* view points to output points */
 	/* the turn between two orientations (see "the turn") */
 	bool rotation_enabled;	/* config `rotation`: the sensor's orientation is followed at all */
@@ -1568,15 +1569,17 @@ static __attribute__((unused)) int view_ph(struct zt_server *server) {
 }
 /* where the bars are, in the view */
 static int inset_top(struct zt_server *server) {
-	return server->orient == 0 ? STATUS_H : 0;
+	return (server->orient == 0 && !server->bars_hidden) ? STATUS_H : 0;
 }
 static int inset_bottom(struct zt_server *server) {
-	return server->orient == 0 ? NAV_H : 0;
+	return (server->orient == 0 && !server->bars_hidden) ? NAV_H : 0;
 }
 static int inset_left(struct zt_server *server) {
+	if (server->bars_hidden) return 0;
 	return server->orient == 90 ? STATUS_H : server->orient == 270 ? NAV_H : 0;
 }
 static __attribute__((unused)) int inset_right(struct zt_server *server) {
+	if (server->bars_hidden) return 0;
 	return server->orient == 90 ? NAV_H : server->orient == 270 ? STATUS_H : 0;
 }
 /* the area between the bars, in the view: the apps' room */
@@ -19363,9 +19366,16 @@ static void ctl_command(struct zt_server *server, char *line) {
 		server->wifi_suspend = true;
 	} else if (strncmp(line, "wifi_suspend off", 16) == 0) {
 		server->wifi_suspend = false;
+	} else if (strcmp(line, "bars off") == 0) {
+		server->bars_hidden = true;
+		damage(server);
+	} else if (strcmp(line, "bars on") == 0) {
+		server->bars_hidden = false;
+		damage(server);
 	} else if (strcmp(line, "orient auto") == 0) {
 		/* the test override off: the sensor's orientation counts again (with
 		 * the `rotation` switch on), and upright without it */
+		server->bars_hidden = false;
 		server->orient_forced = -1;
 		wlr_log(WLR_INFO, "orient: auto (rotation %s, lock %s, sensor %d)",
 			server->rotation_enabled ? "on" : "off", server->rotation_lock ? "on" : "off",
@@ -23810,7 +23820,7 @@ static void render_frame(struct zt_server *server) {
 	boot_logo_draw(server, now);
 	bool retro_home = (retro_home_shown(server) && !lock_shown) ||
 		(retro_on(server) && server->locked);	/* it has its own status column, as its lock has */
-	if (!retro_home) {
+	if (!retro_home && !server->bars_hidden) {
 		if (server->status_clear) {
 			bar_back_mix(server, 0, scan.hit[0], frosted[0], diffuse, false);
 		}
@@ -23920,7 +23930,7 @@ static void render_frame(struct zt_server *server) {
 	}
 	desk_alttab_draw(server);	/* desk: Alt+Tab's cover-flow, over the whole screen but the strip */
 	/* the nav bar stays on top: the panel comes down behind it */
-	if (!server->sensorhub_fail_screen && !(retro_on(server) && server->locked)) {
+	if (!server->sensorhub_fail_screen && !(retro_on(server) && server->locked) && !server->bars_hidden) {
 		if (server->nav_clear || (desk_on(server) && (g_at_open || g_at_t > 0.0005f))) {
 			/* (desk: the strip of apps stays over Alt+Tab, frosted, the
 			 * owner 2026-11-28; its frost what was under it before) */

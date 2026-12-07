@@ -377,7 +377,7 @@ static void set_shell_orient(bool landscape) {
 	snprintf(path, sizeof(path), "%s/ztmetro.ctl", rt && rt[0] ? rt : "/tmp");
 	int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) return;
-	const char *cmd = landscape ? "orient 90\n" : "orient auto\n";
+	const char *cmd = landscape ? "bars off\norient 90\n" : "bars on\norient auto\n";
 	ssize_t r = write(fd, cmd, strlen(cmd));
 	(void)r;
 	close(fd);
