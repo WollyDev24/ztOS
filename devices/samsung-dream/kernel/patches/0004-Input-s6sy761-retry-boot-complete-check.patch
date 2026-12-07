@@ -88,11 +88,11 @@ index 899c179fb..6bd8aa077 100644
  	tid = ((event[0] & S6SY761_MASK_TID) >> 2) - 1;
  	touch_state = (event[0] & S6SY761_MASK_TOUCH_STATE) >> 6;
  
-+	/* Ignore non-finger (hover/palm/wet) or zero-area/pressure noise events */
++	/* Ignore non-finger (hover/palm/wet) or low-area/low-pressure noise events */
 +	if (touch_state != S6SY761_TS_RELEASE &&
 +	    (((((event[6] & S6SY761_MASK_TOUCH_TYPE) >> 4) |
 +	       ((event[7] & S6SY761_MASK_TOUCH_TYPE) >> 6)) != 0) ||
-+	     event[4] == 0 || (event[6] & S6SY761_MASK_Z) == 0))
++	     event[4] < 3 || (event[6] & S6SY761_MASK_Z) < 4))
 +		return;
 +
  	switch (touch_state) {
