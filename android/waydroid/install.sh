@@ -67,6 +67,8 @@ rm -f /etc/systemd/system/ztos-waydroid-audio.service
 install -Dm644 "$here/ztos-waydroid-audio-reconnect.service" /etc/systemd/user/ztos-waydroid-audio-reconnect.service
 install -Dm755 "$here/launch.sh" /usr/local/bin/ztos-waydroid-launch
 install -Dm755 "$here/power.sh" /usr/local/bin/ztos-waydroid-power
+install -Dm644 "$here/ztos-waydroid-idle-halt.service" /etc/systemd/system/ztos-waydroid-idle-halt.service
+install -Dm644 "$here/ztos-waydroid-idle-halt.timer" /etc/systemd/system/ztos-waydroid-idle-halt.timer
 install -Dm755 "$here/ztos-waydroid-boot" /usr/local/libexec/ztos-waydroid-boot
 install -Dm644 "$here/ztos-waydroid-network.service" /etc/systemd/system/ztos-waydroid-network.service
 install -Dm644 "$here/ztos-waydroid-session.service" /etc/systemd/user/ztos-waydroid-session.service
@@ -86,7 +88,7 @@ visudo -cf "$sudoers"
 install -m440 "$sudoers" /etc/sudoers.d/ztos-waydroid
 waydroid upgrade -o
 systemctl daemon-reload
-systemctl enable --now waydroid-container.service ztos-waydroid-network.service
+systemctl enable --now waydroid-container.service ztos-waydroid-network.service ztos-waydroid-idle-halt.timer
 systemctl restart ztos-waydroid-network.service
 systemctl --global enable ztos-waydroid-audio-reconnect.service
 systemctl --global enable ztos-waydroid-boot.service

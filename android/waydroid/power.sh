@@ -41,13 +41,44 @@ push_hold_active() {
 }
 runtime=${XDG_RUNTIME_DIR:-$ZTOS_RUNTIME_DIR}
 policy="$runtime/ztos-waydroid-power-state"
+last_active="$runtime/ztos-waydroid-last-active"
+idle_halt_sec=300
+if [[ -r $config ]]; then
+	cfg_halt=$(sed -n 's/^[[:space:]]*idle_halt_sec[[:space:]]*=[[:space:]]*//p' "$config" | tail -n 1)
+	if [[ $cfg_halt =~ ^[0-9]+$ ]]; then idle_halt_sec=$cfg_halt; fi
+fi
 case ${1:-} in
     active|idle|screen-off)
         printf '%s\n' "$1" > "$policy.$$"
         mv -f "$policy.$$" "$policy"
+        if [[ $1 == active ]] || [[ ! -e $last_active ]]; then
+            date +%s > "$last_active"
+        fi
         ;;
     sync) [[ -r $policy ]] || exit 0 ;;
     screen-on) exit 0 ;;
+    cleanup)
+        (( idle_halt_sec > 0 )) || exit 0
+        systemctl is-active --quiet waydroid-container.service || exit 0
+        launch_in_progress && { date +%s > "$last_active"; exit 0; }
+        push_hold_active && { date +%s > "$last_active"; exit 0; }
+        keep_awake_active && exit 0
+        state=$(cat "$policy" 2>/dev/null || echo idle)
+        if [[ $state == active ]]; then
+            date +%s > "$last_active"
+            exit 0
+        fi
+        now=$(date +%s)
+        last=$(cat "$last_active" 2>/dev/null || echo "$now")
+        if ! [[ $last =~ ^[0-9]+$ ]]; then last=$now; fi
+        if (( now - last >= idle_halt_sec )); then
+            echo "ztos-waydroid-power: halting idle Waydroid after $((now - last))s"
+            XDG_RUNTIME_DIR=$ZTOS_RUNTIME_DIR systemctl --user -M "$ZTOS_USER@" stop ztos-waydroid-session.service 2>/dev/null || true
+            systemctl stop waydroid-container.service 2>/dev/null || true
+            rm -f "$last_active"
+        fi
+        exit 0
+        ;;
     *) exit 2 ;;
 esac
 # One finite worker at a time; stale children read current compositor policy.

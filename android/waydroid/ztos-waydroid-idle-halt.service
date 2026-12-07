@@ -1,0 +1,6 @@
+[Unit]
+Description=Halt idle Waydroid container after inactivity
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ztos-waydroid-power cleanup

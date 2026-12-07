@@ -1,0 +1,9 @@
+[Unit]
+Description=Periodic idle Waydroid cleanup
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=1m
+
+[Install]
+WantedBy=timers.target
