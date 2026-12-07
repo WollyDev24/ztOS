@@ -1119,17 +1119,43 @@ static bool back(void) {
 	return false;
 }
 
+static void make_quad(double lx, double ly, double lw, double lh, bool rot, double c[4][3]) {
+	if (!rot) {
+		c[0][0] = lx;      c[0][1] = ly;      c[0][2] = 0;
+		c[1][0] = lx + lw; c[1][1] = ly;      c[1][2] = 0;
+		c[2][0] = lx;      c[2][1] = ly + lh; c[2][2] = 0;
+		c[3][0] = lx + lw; c[3][1] = ly + lh; c[3][2] = 0;
+	} else {
+		c[0][0] = zmc.width - ly;        c[0][1] = lx;      c[0][2] = 0;
+		c[1][0] = zmc.width - ly;        c[1][1] = lx + lw; c[1][2] = 0;
+		c[2][0] = zmc.width - (ly + lh); c[2][1] = lx;      c[2][2] = 0;
+		c[3][0] = zmc.width - (ly + lh); c[3][1] = lx + lw; c[3][2] = 0;
+	}
+}
+
 static void overlay(int page) {
 	if (page != PAGE_WATCH || !mpv_ctx || !mpv_active) return;
 	if (!mpv_ensure_gl()) return;
 
+	bool rot = mpv_fullscreen && !zmc_landscape();
+	double sw = mpv_fullscreen ? (rot ? zmc.height : zmc.width) : watch_stage_w;
+	double sh = mpv_fullscreen ? (rot ? zmc.width : zmc.height) : watch_stage_h;
 	double sx = 0, sy = mpv_fullscreen ? 0 : (watch_stage_y - zmc.scroll);
-	double sw = mpv_fullscreen ? zmc.width : watch_stage_w;
-	double sh = mpv_fullscreen ? zmc.height : watch_stage_h;
 	if (!mpv_fullscreen && (sy + sh <= watch_stage_y || sy >= zmc.height)) return;
 
+	double vid_w = sw, vid_h = sh, ox = 0, oy = 0;
+	if (mpv_fullscreen) {
+		vid_h = floor(sw * 9.0 / 16.0);
+		if (vid_h > sh) {
+			vid_h = sh;
+			vid_w = floor(sh * 16.0 / 9.0);
+		}
+		ox = (sw - vid_w) / 2.0;
+		oy = (sh - vid_h) / 2.0;
+	}
+
 	int fw = mpv_fullscreen ? 1280 : 854;
-	int fh = mpv_fullscreen ? (int)(1280.0 * sh / sw) : (int)(854.0 * sh / sw);
+	int fh = (int)(fw * vid_h / vid_w);
 	if (fh < 64) fh = 64;
 	uint64_t uflags = mpv_render_context_update(mpv_gl);
 	bool did_render = false;
@@ -1157,13 +1183,10 @@ static void overlay(int page) {
 	} else {
 		zmc_gpu_rect(0, 0, zmc.width, zmc.height, 0, 0, 0);
 	}
-	double corners[4][3] = {
-		{ sx, sy, 0 },
-		{ sx + sw, sy, 0 },
-		{ sx, sy + sh, 0 },
-		{ sx + sw, sy + sh, 0 },
-	};
-	zmc_gpu_gl_tex((unsigned)mpv_tex, corners, 1.0);
+	double vcorners[4][3], hcorners[4][3];
+	make_quad(sx + ox, sy + oy, vid_w, vid_h, rot, vcorners);
+	make_quad(sx, sy, sw, sh, rot, hcorners);
+	zmc_gpu_gl_tex((unsigned)mpv_tex, vcorners, 1.0);
 
 	if (hud_visible) {
 		int hw = (int)sw;
@@ -1186,7 +1209,7 @@ static void overlay(int page) {
 			hud_rev++;
 			hud_dirty = false;
 		}
-		if (hud_sf) zmc_gpu_quad(hud_sf, hud_rev, corners, 1.0);
+		if (hud_sf) zmc_gpu_quad(hud_sf, hud_rev, hcorners, 1.0);
 	} else if (mpv_dur > 0.1) {
 		double frac = mpv_pos / mpv_dur;
 		if (frac < 0) frac = 0;
@@ -1194,7 +1217,8 @@ static void overlay(int page) {
 		double ar = ((zmc.accent >> 16) & 0xff) / 255.0;
 		double ag = ((zmc.accent >> 8) & 0xff) / 255.0;
 		double ab = (zmc.accent & 0xff) / 255.0;
-		zmc_gpu_rect(sx, sy + sh - 3.0, sw * frac, 3.0, ar, ag, ab);
+		if (rot) zmc_gpu_rect(0, 0, 3.0, sw * frac, ar, ag, ab);
+		else zmc_gpu_rect(sx, sy + sh - 3.0, sw * frac, 3.0, ar, ag, ab);
 	}
 	if (!mpv_fullscreen) zmc_gpu_gl_restore();
 	if (did_render) mpv_render_context_report_swap(mpv_gl);
@@ -1204,29 +1228,34 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 	(void)id; (void)time;
 	if (zmc.page != PAGE_WATCH || !mpv_active || !mpv_has_frame) return false;
 	if (mpv_fullscreen) {
+		bool rot = !zmc_landscape();
+		double lx = rot ? y : x;
+		double ly = rot ? (zmc.width - x) : y;
+		double lw = rot ? zmc.height : zmc.width;
+		double lh = rot ? zmc.width : zmc.height;
 		if (phase == 0) {
-			touch_down_x = x;
-			touch_down_y = y;
+			touch_down_x = lx;
+			touch_down_y = ly;
 			return true;
 		}
-		if (phase == 2 && hypot(x - touch_down_x, y - touch_down_y) < 20) {
+		if (phase == 2 && hypot(lx - touch_down_x, ly - touch_down_y) < 20) {
 			if (!hud_visible) {
 				hud_visible = true;
 				hud_ticks = 35;
 				hud_dirty = true;
 				zmc_present();
-			} else if (y >= zmc.height - 44 && x >= zmc.width - 52) {
+			} else if (ly >= lh - 44 && lx >= lw - 52) {
 				activate(ACT_FULLSCREEN, 0);
-			} else if (y >= zmc.height - 32 && x < zmc.width - 52) {
-				int pct = (int)(x * 100.0 / (zmc.width - 52.0));
+			} else if (ly >= lh - 32 && lx < lw - 52) {
+				int pct = (int)(lx * 100.0 / (lw - 52.0));
 				if (pct < 0) pct = 0;
 				if (pct > 99) pct = 99;
 				activate(ACT_SEEK_PCT, pct);
-			} else if (fabs(y - zmc.height / 2.0) <= 44) {
-				double cx = zmc.width / 2.0;
-				if (fabs(x - (cx - 64)) <= 32) activate(ACT_SEEK_BACK, 0);
-				else if (fabs(x - cx) <= 36) activate(ACT_PLAY, 0);
-				else if (fabs(x - (cx + 64)) <= 32) activate(ACT_SEEK_FWD, 0);
+			} else if (fabs(ly - lh / 2.0) <= 44) {
+				double cx = lw / 2.0;
+				if (fabs(lx - (cx - 64)) <= 32) activate(ACT_SEEK_BACK, 0);
+				else if (fabs(lx - cx) <= 36) activate(ACT_PLAY, 0);
+				else if (fabs(lx - (cx + 64)) <= 32) activate(ACT_SEEK_FWD, 0);
 				else { hud_visible = false; zmc_present(); }
 			} else {
 				hud_visible = false;
