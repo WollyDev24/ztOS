@@ -59,6 +59,8 @@ def http_json(url, data=None, headers=None, form=False):
             return e.code, json.loads(raw)
         except Exception:
             return e.code, {"error": raw or str(e)}
+    except Exception as e:
+        return 0, {"error": str(e)}
 
 
 def load_oauth():
@@ -315,15 +317,18 @@ def ytdlp_search(query, count=20):
     if os.path.exists(COOKIES_PATH):
         opts["cookiefile"] = COOKIES_PATH
     out = []
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
-        for e in (info or {}).get("entries") or []:
-            vid = e.get("id")
-            if not vid:
-                continue
-            d = e.get("duration")
-            dur = f"{int(d)//60}:{int(d)%60:02d}" if isinstance(d, (int, float)) else ""
-            out.append((vid, e.get("title") or vid, e.get("channel") or e.get("uploader") or "YouTube", dur))
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
+            for e in (info or {}).get("entries") or []:
+                vid = e.get("id")
+                if not vid:
+                    continue
+                d = e.get("duration")
+                dur = f"{int(d)//60}:{int(d)%60:02d}" if isinstance(d, (int, float)) else ""
+                out.append((vid, e.get("title") or vid, e.get("channel") or e.get("uploader") or "YouTube", dur))
+    except Exception:
+        return []
     return out
 
 
@@ -353,13 +358,17 @@ def cmd_play(vid):
     opts = {
         "quiet": True,
         "no_warnings": True,
-        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
+        "format": "bestvideo[vcodec^=avc1][height<=720]+bestaudio/best[vcodec^=avc1][height<=720]/18/best[height<=720]/best",
         "noplaylist": True,
     }
     if os.path.exists(COOKIES_PATH):
         opts["cookiefile"] = COOKIES_PATH
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+    except Exception as e:
+        print(f"ERROR\t{clean_tsv(str(e))}")
+        return
     vurl = ""
     aurl = ""
     req = info.get("requested_formats")

@@ -247,10 +247,14 @@ static void launch_mpv(const char *vurl, const char *aurl, const char *title) {
 		snprintf(title_arg, sizeof(title_arg), "--force-media-title=%s", title && title[0] ? title : "YouTube");
 		if (aurl && aurl[0]) {
 			snprintf(audio_arg, sizeof(audio_arg), "--audio-file=%s", aurl);
-			execlp("mpv", "mpv", "--force-window=yes", "--fs", "--hwdec=auto-safe",
+			execlp("mpv", "mpv", "--force-window=yes", "--fs", "--vo=gpu", "--hwdec=auto-safe",
+				"--framedrop=vo", "--vd-lavc-threads=4", "--cache=yes", "--demuxer-max-bytes=32M",
+				"--script-opts=osc-layout=bottombar,osc-seekbarstyle=bar,osc-scalefullscreen=2.2,osc-scalewindowed=2.2,osc-hidetimeout=4000,osc-timems=no",
 				"--ytdl=no", title_arg, audio_arg, vurl, (char *)NULL);
 		} else {
-			execlp("mpv", "mpv", "--force-window=yes", "--fs", "--hwdec=auto-safe",
+			execlp("mpv", "mpv", "--force-window=yes", "--fs", "--vo=gpu", "--hwdec=auto-safe",
+				"--framedrop=vo", "--vd-lavc-threads=4", "--cache=yes", "--demuxer-max-bytes=32M",
+				"--script-opts=osc-layout=bottombar,osc-seekbarstyle=bar,osc-scalefullscreen=2.2,osc-scalewindowed=2.2,osc-hidetimeout=4000,osc-timems=no",
 				"--ytdl=no", title_arg, vurl, (char *)NULL);
 		}
 		_exit(127);

@@ -2448,6 +2448,7 @@ static void present_gpu(uint32_t ms) {
 static struct {
 	pthread_t thread;
 	bool busy;
+	volatile bool finished;
 	int page, previous, scale;
 	cairo_surface_t *surface;
 	double content_h;
@@ -2479,6 +2480,7 @@ static void *bg_draw(void *unused) {
 	}
 	bg.surface = surface;
 	bg.took = now_ms() - began;
+	bg.finished = true;
 	return NULL;
 }
 
@@ -2488,6 +2490,7 @@ static void bg_start(int target) {
 	bg.previous = zmc.page;
 	bg.scale = zmc.scale;
 	bg.surface = NULL;
+	bg.finished = false;
 	zmc.page = target;	/* as gpu_prepare_destination had it while drawing */
 	if (pthread_create(&bg.thread, NULL, bg_draw, NULL) == 0) {
 		bg.busy = true;
@@ -5127,11 +5130,12 @@ int zmc_run(const struct zmc_app *app, int first_page) {
 		if (bg.busy && !zmc.anim_active && !zmc.anim_target_pending) {
 			bg_finish();
 		}
-		if (timer_fd >= 0 && timer_tick && !bg.busy) {
+		bool bg_drawing = bg.busy && !bg.finished;
+		if (timer_fd >= 0 && timer_tick && !bg_drawing) {
 			fds[n] = (struct pollfd){ timer_fd, POLLIN, 0 };
 			map[n++] = -2;
 		}
-		for (int i = 0; i < MAX_SOURCES && !bg.busy; i++) {
+		for (int i = 0; i < MAX_SOURCES && !bg_drawing; i++) {
 			if (sources[i].ready) {
 				fds[n] = (struct pollfd){ sources[i].fd, POLLIN, 0 };
 				map[n++] = i;
