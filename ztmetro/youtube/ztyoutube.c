@@ -228,7 +228,7 @@ static void spawn_job(enum job_kind kind, const char *arg1, const char *arg2) {
 	job_len = 0;
 	job_buf[0] = 0;
 	zmc_watch_fd(job_fd, on_job_fd, NULL);
-	zmc_busy(true);
+	zmc_redraw();
 	fprintf(stderr, "ztyoutube: spawn kind=%d pid=%d fd=%d\n", (int)kind, (int)pid, job_fd);
 }
 
@@ -264,7 +264,6 @@ static void launch_mpv(const char *vurl, const char *aurl, const char *title) {
 static void finish_job(void) {
 	enum job_kind done_kind = cur_job;
 	cur_job = JOB_NONE;
-	zmc_busy(false);
 
 	if (job_len > 0 && job_buf[job_len - 1] == '\n') job_buf[--job_len] = 0;
 

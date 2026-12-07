@@ -2588,16 +2588,19 @@ static void theme_check(void) {
 static bool resizing;	/* a new size is being taken (zmc_apply_resize) */
 
 static void present(void) {
+	static bool in_present;
 	if (!zmc.configured) return;
-	if (resizing) {
+	if (resizing || in_present) {
 		/* asked for by an app's callback while the new size is taken: the
 		 * frame comes once it is all taken, at the new size */
 		zmc.dirty = true;
 		return;
 	}
+	in_present = true;
 	theme_check();
 	if (zmc.frame) {
 		zmc.dirty = true;
+		in_present = false;
 		return;
 	}
 	/* frames that came late while something moved, and what was moving, into
@@ -2655,12 +2658,13 @@ static void present(void) {
 			zmc.app->arrived(zmc.page);
 		}
 	}
-	if (zmc.frame) return;	/* arrived() may have committed an updated page */
+	if (zmc.frame) { in_present = false; return; }	/* arrived() may have committed an updated page */
 	/* while pages move they are drawn at half the pixels each way */
 	int scale = zmc.anim_active || ((zmc.slide_active || zmc.swiping || zmc.spring) && zmc.piv_ready) ?
 		ANIM_SCALE : zmc.scale;
 	if (zmg_ready()) {
 		present_gpu(ms);
+		in_present = false;
 		return;
 	}
 	/* a page at rest or scrolling, with nothing pressed: the list's own surface */
@@ -2672,6 +2676,7 @@ static void present(void) {
 			if (!shown) {
 				zmc.dirty = true;	/* no buffer free yet: at the next frame */
 			}
+			in_present = false;
 			return;
 		}
 	}
@@ -2679,6 +2684,7 @@ static void present(void) {
 	struct zmc_buffer *buffer = buffer_get(zmc.width * scale, zmc.height * scale);
 	if (!buffer) {
 		zmc.dirty = true;
+		in_present = false;
 		return;
 	}
 	zmc.dirty = false;
@@ -2766,6 +2772,7 @@ static void present(void) {
 	wl_callback_add_listener(zmc.frame, &frame_listener, NULL);
 	wl_surface_commit(zmc.surface);
 	buffer->busy = true;
+	in_present = false;
 }
 
 /* The rows of the page just drawn into a snapshot, from what a tap would hit:
