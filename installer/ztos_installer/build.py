@@ -638,6 +638,34 @@ def make_twrp_zip(s: Settings) -> Path:
     with gz_tmp.open("wb") as out_f:
         subprocess.run(["gzip", "-6", "-c", str(rootimg)], stdout=out_f, check=True)
 
+    update_tar = s.dir / "update.tar.gz"
+    update_tar.unlink(missing_ok=True)
+    upd_stage = s.dir / "_upd_stage"
+    if upd_stage.exists():
+        shutil.rmtree(upd_stage)
+    upd_paths = [
+        "usr/local",
+        "usr/share/ztos-waydroid",
+        "usr/lib/modules",
+        "etc/systemd/system",
+        "etc/udev/rules.d",
+        "etc/umtprd",
+        "etc/polkit-1",
+    ]
+    for rel in upd_paths:
+        dst = upd_stage / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["debugfs", "-R", f"rdump /{rel} {dst.parent}", str(rootimg)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    has_update_tar = any(upd_stage.rglob("*"))
+    if has_update_tar:
+        subprocess.run(["tar", "-czf", str(update_tar), "-C", str(upd_stage), "."], check=True)
+    shutil.rmtree(upd_stage, ignore_errors=True)
+
     chunk_max = 1024 * 1024 * 1024  # 1 GiB chunks avoid BusyBox unzip 2G/4G Zip64 limits
     part_names = []
     zip_path.unlink(missing_ok=True)
@@ -666,6 +694,8 @@ def make_twrp_zip(s: Settings) -> Path:
                     chunk_path.unlink(missing_ok=True)
                     idx += 1
 
+            if has_update_tar:
+                zf.write(update_tar, arcname="update.tar.gz")
             if has_boot:
                 zf.write(bootimg, arcname="boot.img")
 
@@ -710,17 +740,48 @@ ui "Unmounting /data..."
 umount /data 2>/dev/null || true
 umount /sdcard 2>/dev/null || true
 
-ui "Flashing root filesystem to USERDATA..."
-(
-    for part in {parts_str}; do
-        unzip -p "$ZIP" "$part" || exit 1
-    done
-) | gzip -dc | dd of="$P/USERDATA" bs=4194304 || abort "Failed writing USERDATA"
-sync
+MODE="clean"
+if [ -e /sbin/e2fsck ] || command -v e2fsck >/dev/null 2>&1; then
+    MNT="/tmp/ztos-mnt"
+    mkdir -p "$MNT"
+    if mount -o ro "$P/USERDATA" "$MNT" 2>/dev/null; then
+        if [ -x "$MNT/usr/local/bin/ztmetro" ] && unzip -l "$ZIP" update.tar.gz >/dev/null 2>&1; then
+            ui "----------------------------------------"
+            ui "Existing ztOS installation detected!"
+            ui "  VOL UP (or wait 10s) = Update (Keep Data)"
+            ui "  VOL DOWN             = Clean Install (WIPE)"
+            ui "----------------------------------------"
+            CHOICE="update"
+            if command -v getevent >/dev/null 2>&1; then
+                KEY=$(timeout 10 sh -c 'getevent -l 2>/dev/null | while read -r line; do case "$line" in *KEY_VOLUMEUP*DOWN*) echo update; break ;; *KEY_VOLUMEDOWN*DOWN*) echo clean; break ;; esac; done' || true)
+                [ -n "$KEY" ] && CHOICE="$KEY"
+            fi
+            MODE="$CHOICE"
+        fi
+        umount "$MNT" 2>/dev/null || true
+    fi
+fi
 
-ui "Verifying USERDATA..."
-ACTUAL_ROOT=$(head -c {root_size} "$P/USERDATA" | sha256sum | cut -d' ' -f1)
-[ "$ACTUAL_ROOT" = "{root_sha}" ] || abort "USERDATA checksum mismatch ($ACTUAL_ROOT)"
+if [ "$MODE" = "update" ]; then
+    ui "Updating ztOS in-place (preserving user data)..."
+    e2fsck -pf "$P/USERDATA" 2>/dev/null || true
+    mount -o rw "$P/USERDATA" "$MNT" || abort "Failed mounting USERDATA for update"
+    unzip -p "$ZIP" update.tar.gz | tar -xz -C "$MNT" || {{ umount "$MNT" 2>/dev/null || true; abort "Failed extracting update.tar.gz"; }}
+    sync
+    umount "$MNT" || abort "Failed unmounting USERDATA"
+else
+    ui "Clean install: flashing root filesystem to USERDATA..."
+    (
+        for part in {parts_str}; do
+            unzip -p "$ZIP" "$part" || exit 1
+        done
+    ) | gzip -dc | dd of="$P/USERDATA" bs=4194304 || abort "Failed writing USERDATA"
+    sync
+
+    ui "Verifying USERDATA..."
+    ACTUAL_ROOT=$(head -c {root_size} "$P/USERDATA" | sha256sum | cut -d' ' -f1)
+    [ "$ACTUAL_ROOT" = "{root_sha}" ] || abort "USERDATA checksum mismatch ($ACTUAL_ROOT)"
+fi
 {boot_block}
 ui "Done! Reboot to system."
 exit 0
@@ -731,6 +792,7 @@ exit 0
             zf.writestr("META-INF/com/google/android/updater-script", "#dummy\n")
     finally:
         gz_tmp.unlink(missing_ok=True)
+        update_tar.unlink(missing_ok=True)
     return zip_path
 
 
