@@ -517,13 +517,16 @@ static void finish_job(void) {
 				*aurl++ = 0;
 				char *title = strchr(aurl, '\t');
 				if (title) *title++ = 0;
-				snprintf(watch_status, sizeof(watch_status), "Playing in mpv");
+				snprintf(watch_status, sizeof(watch_status), "Buffering video...");
 				launch_mpv(vurl, aurl, title ? title : "");
+				zmc_redraw();
 			}
 		} else if (strncmp(job_buf, "ERROR\t", 6) == 0) {
 			snprintf(watch_status, sizeof(watch_status), "%s", job_buf + 6);
+			zmc_redraw();
 		} else {
 			snprintf(watch_status, sizeof(watch_status), "Could not resolve video stream.");
+			zmc_redraw();
 		}
 	}
 	if (cur_job == JOB_NONE) {
@@ -1191,8 +1194,10 @@ static void overlay(int page) {
 		mpv_render_context_render(mpv_gl, rparams);
 		zmc_gpu_gl_restore();
 		mpv_need_render = false;
-		mpv_has_frame = true;
-		did_render = true;
+		if (uflags & MPV_RENDER_UPDATE_FRAME) {
+			mpv_has_frame = true;
+			did_render = true;
+		}
 	}
 	if (!mpv_has_frame) return;
 
