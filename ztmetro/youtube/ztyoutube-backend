@@ -386,7 +386,7 @@ def cmd_play(vid):
     opts = {
         "quiet": True,
         "no_warnings": True,
-        "format": "bestvideo[vcodec^=avc1][height<=720]+bestaudio/best[vcodec^=avc1][height<=720]/18/best[height<=720]/best",
+        "format": "bestvideo[vcodec^=avc1][height<=720][fps<=30]+bestaudio/best[vcodec^=avc1][height<=720]/18/best[height<=720]/best",
         "noplaylist": True,
     }
     if os.path.exists(COOKIES_PATH):

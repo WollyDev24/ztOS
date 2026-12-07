@@ -320,6 +320,8 @@ static bool mpv_ensure_init(void) {
 	mpv_set_option_string(mpv_ctx, "keep-open", "yes");
 	mpv_set_option_string(mpv_ctx, "cache", "yes");
 	mpv_set_option_string(mpv_ctx, "demuxer-max-bytes", "32M");
+	mpv_set_option_string(mpv_ctx, "demuxer-readahead-secs", "20");
+	mpv_set_option_string(mpv_ctx, "video-sync", "audio");
 	mpv_set_option_string(mpv_ctx, "framedrop", "vo");
 	mpv_set_option_string(mpv_ctx, "vd-lavc-fast", "yes");
 	mpv_set_option_string(mpv_ctx, "vd-lavc-threads", "4");
@@ -391,9 +393,14 @@ static void launch_mpv(const char *vurl, const char *aurl, const char *title) {
 	mpv_set_property(mpv_ctx, "pause", MPV_FORMAT_FLAG, &pause_flag);
 	if (title && title[0]) mpv_set_property_string(mpv_ctx, "force-media-title", title);
 	if (aurl && aurl[0]) {
-		mpv_set_property_string(mpv_ctx, "audio-files", aurl);
+		mpv_node item = { .format = MPV_FORMAT_STRING, .u.string = (char *)aurl };
+		mpv_node_list list = { .num = 1, .values = &item };
+		mpv_node arr = { .format = MPV_FORMAT_NODE_ARRAY, .u.list = &list };
+		mpv_set_property(mpv_ctx, "audio-files", MPV_FORMAT_NODE, &arr);
 	} else {
-		mpv_set_property_string(mpv_ctx, "audio-files", "");
+		mpv_node_list list = { .num = 0, .values = NULL };
+		mpv_node arr = { .format = MPV_FORMAT_NODE_ARRAY, .u.list = &list };
+		mpv_set_property(mpv_ctx, "audio-files", MPV_FORMAT_NODE, &arr);
 	}
 	const char *cmd[] = { "loadfile", vurl, "replace", NULL };
 	mpv_command_async(mpv_ctx, 0, cmd);
@@ -1125,7 +1132,8 @@ static void overlay(int page) {
 	int fh = mpv_fullscreen ? (int)(1280.0 * sh / sw) : (int)(854.0 * sh / sw);
 	if (fh < 64) fh = 64;
 	uint64_t uflags = mpv_render_context_update(mpv_gl);
-	if ((uflags & MPV_RENDER_UPDATE_FRAME) || mpv_need_render || fw != mpv_fbo_w || fh != mpv_fbo_h) {
+	bool did_render = false;
+	if ((uflags & MPV_RENDER_UPDATE_FRAME) || fw != mpv_fbo_w || fh != mpv_fbo_h) {
 		mpv_ensure_fbo(fw, fh);
 		mpv_opengl_fbo fbo = { .fbo = (int)mpv_fbo, .w = mpv_fbo_w, .h = mpv_fbo_h, .internal_format = GL_RGBA };
 		int flip_y = 0;
@@ -1140,6 +1148,7 @@ static void overlay(int page) {
 		zmc_gpu_gl_restore();
 		mpv_need_render = false;
 		mpv_has_frame = true;
+		did_render = true;
 	}
 	if (!mpv_has_frame) return;
 
@@ -1188,6 +1197,7 @@ static void overlay(int page) {
 		zmc_gpu_rect(sx, sy + sh - 3.0, sw * frac, 3.0, ar, ag, ab);
 	}
 	if (!mpv_fullscreen) zmc_gpu_gl_restore();
+	if (did_render) mpv_render_context_report_swap(mpv_gl);
 }
 
 static bool touch(int phase, int id, double x, double y, uint32_t time) {
