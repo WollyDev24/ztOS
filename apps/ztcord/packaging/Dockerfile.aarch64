@@ -1,0 +1,28 @@
+# Native aarch64 build image for ztCord.
+#
+# The phone runs Arch Linux ARM, so the simplest reliable build is to compile
+# inside the same distribution instead of assembling a cross sysroot by hand:
+#
+#   docker build --platform linux/arm64 \
+#       -t ztcord-aarch64-build -f packaging/Dockerfile.aarch64 packaging
+#   docker run --rm --platform linux/arm64 --user "$(id -u):$(id -g)" \
+#       -e HOME=/tmp -v "$PWD/../..:/repo" -w /repo/apps/ztcord \
+#       ztcord-aarch64-build sh -ec 'cmake -S . -B build/aarch64 ...'
+#
+# x86_64 hosts need binfmt for aarch64 (qemu-user-static). The helper script
+# scripts/build-aarch64.sh does all of the above with docker or podman.
+FROM docker.io/menci/archlinuxarm:latest
+
+# zrnui/zrnapp plus everything ztCord links itself. curl and jansson are kept
+# explicit even though the zrnSDK image carries them: a plain Arch ARM image
+# does not, and a missing .pc file turns into a confusing CMake error.
+RUN pacman-key --init && pacman-key --populate archlinuxarm \
+ && pacman --disable-sandbox -Syu --noconfirm --needed \
+      base-devel cmake ninja pkgconf \
+      freetype2 fontconfig libpng libjpeg-turbo \
+      mesa wayland libxkbcommon wayland-protocols \
+      curl jansson libwebp giflib ffmpeg \
+ && pacman --disable-sandbox -Scc --noconfirm
+
+WORKDIR /repo
+CMD ["bash"]

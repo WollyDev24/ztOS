@@ -64,6 +64,9 @@ wayland freetype2 harfbuzz fontconfig libpng libglvnd
 python-cryptography
 libsodium openssl sqlite zlib curl systemd-libs
 
+# ztCord (apps/ztcord): Discord JSON, images/GIF/WebP and video decoding
+jansson libwebp giflib ffmpeg libjpeg-turbo
+
 # the SDK: apps in Python and Qt
 python
 pyside6

@@ -144,18 +144,48 @@ GIF/WebP playback and gateway heartbeats impossible without blocking the window.
 (called after `Zroot_tick` in the Wayland loop, with a no-Wayland stub), and
 `main.c` wires `app_tick` into it.
 
-## Phone build status
+## aarch64 build
 
-`CMakePresets.json` contains `phone-debug` and `phone-release` presets that use
-`third_party/zrn-sdk/cmake/toolchain-aarch64.cmake`. A phone build needs an
-aarch64 sysroot (`ZRN_SYSROOT`, normally made by `tools/zrn sysroot`). That
-command needs `podman`, which is not installed here, and the host's
-`/usr/aarch64-linux-gnu` only has libc headers/libraries: no cross
-`wayland-client`, `xkbcommon`, `egl`, `glesv2`, `freetype2`, `libpng`,
-`libcurl`, `jansson`, `libwebp`, `giflib` or FFmpeg. Consequently the
-`aarch64` binary could not be produced in this environment; the host build and
-the full headless suite are green, and `scripts/package.sh` produces the exact
-staged tree that the phone install expects once a sysroot is available.
+```sh
+./scripts/build-aarch64.sh
+```
+
+The helper uses Docker when it is installed and Podman otherwise. It builds
+`packaging/Dockerfile.aarch64` once (Arch Linux ARM plus the zrnSDK and ztCord
+dependencies), then compiles natively as your user inside that container. On an
+x86_64 host Docker needs aarch64 `binfmt` (`qemu-user-static`); if
+`docker run --platform linux/arm64 ...` says `exec format error`, register it
+once with:
+
+```sh
+docker run --privileged --rm tonistiigi/binfmt --install arm64
+```
+
+The output is a complete stowed tree at
+`dist/ztcord-aarch64/usr/local/` (binary, `.desktop`, icon, `theme.ini` and
+fixtures). The binary is a real ARM aarch64 ELF; the helper also runs a headless
+render smoke test inside the container, under aarch64, before it is copied out.
+
+Runtime libraries are linked dynamically against Arch Linux ARM. The ztOS
+package list (`os/packages/common`) carries `jansson`, `libwebp`, `giflib`,
+`ffmpeg` and `libjpeg-turbo` for ztCord; `curl`, `wayland`, `freeType`,
+`fontconfig`, `libpng` and `libglvnd` were already there. On a phone that was
+flashed before those lines existed:
+
+```sh
+sudo pacman -S --needed jansson libwebp giflib ffmpeg libjpeg-turbo
+```
+
+Copy the staged tree with the usual package tooling, or:
+
+```sh
+rsync -a dist/ztcord-aarch64/usr/local/ root@phone:/usr/local/
+```
+
+The cross presets (`phone-debug`, `phone-release`) are still available for a
+sysroot build. They need an aarch64 sysroot from `third_party/zrn-sdk/tools/zrn
+sysroot` (Podman), or an equivalent tree exported with Docker, in
+`ZRN_SYSROOT`; they are not required by the container build above.
 
 ## Storage
 
