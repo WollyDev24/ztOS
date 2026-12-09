@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=ztCord
+Comment=Native Metro Discord client
+Exec=ztcord
+Terminal=false
+Type=Application
+Icon=ztcord
+Categories=Network;Chat;InstantMessaging;
+Keywords=discord;chat;messages;

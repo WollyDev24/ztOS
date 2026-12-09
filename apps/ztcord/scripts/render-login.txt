@@ -1,0 +1,6 @@
+# Sign-in page, empty and filled states.
+page login
+render out/login.png
+tap 400 1100
+text wolly@ztos.online
+render out/login-filled.png

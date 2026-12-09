@@ -1,0 +1,15 @@
+# Login flow, long-press menu, and attachment upload.
+page login
+tap 300 1460
+wait 500
+render out/after-login.png
+
+show channel 401
+hold 500 800 700
+render out/context-message.png
+
+page picker
+wait 300
+tap 500 450
+wait 400
+render out/attached.png

@@ -1,0 +1,4 @@
+# Attachment picker over the fixtures directory.
+page picker
+wait 300
+render out/picker.png
