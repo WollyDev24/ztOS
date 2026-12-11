@@ -811,14 +811,16 @@ static double lrows_show(cairo_t *cr, double y, int set) {
 static struct zapps zapps;
 static bool zapps_busy, zapps_loaded;
 static int zapp_shown = -1;
+static char zapp_shown_id[128];
 static char zapp_note[240];
 
-struct zjob { struct zapps got; bool refresh; char id[128]; bool remove; const char *err; };
+struct zjob { struct zapps got; bool refresh; char id[128]; enum zapp_backend backend; bool remove; const char *err; };
 
 static bool zapps_refreshed, zapps_acting, pend_remove;
+static enum zapp_backend pend_backend;
 static char pend_id[128];
 static bool zapp_confirm;
-static void zapps_start(bool refresh, const char *id, bool remove);
+static void zapps_start(bool refresh, const char *id, enum zapp_backend backend, bool remove);
 
 static void zapps_done(void *arg) {
 	struct zjob *j = arg;
@@ -827,7 +829,20 @@ static void zapps_done(void *arg) {
 	zapps_busy = false;
 	zapps_loaded = true;
 	zmc_busy(false);
-	if (j->err && j->err[0]) snprintf(zapp_note, sizeof(zapp_note), "%s", j->err);
+	if (j->err && j->err[0]) {
+		snprintf(zapp_note, sizeof(zapp_note), "%s", j->err);
+	} else if (j->id[0]) {
+		shell_ctl("apps");
+	}
+	if (zapp_shown_id[0]) {
+		zapp_shown = -1;
+		for (int i = 0; i < zapps.n; i++) {
+			if (!strcmp(zapps.apps[i].id, zapp_shown_id)) {
+				zapp_shown = i;
+				break;
+			}
+		}
+	}
 	bool then_refresh = !j->refresh && !j->id[0] && !zapps_refreshed;
 	free(j);
 	zmc_redraw();
@@ -835,30 +850,38 @@ static void zapps_done(void *arg) {
 	zapps_acting = false;
 	if (pend_id[0]) {
 		char id[128];
+		enum zapp_backend pb = pend_backend;
 		snprintf(id, sizeof(id), "%s", pend_id);
 		pend_id[0] = 0;
-		zapps_start(false, id, pend_remove);
+		zapps_start(false, id, pb, pend_remove);
 	} else if (then_refresh) {
 		zapps_refreshed = true;
-		zapps_start(true, NULL, false);
+		zapps_start(true, NULL, ZAPP_ZTOS, false);
 	}
 }
 
 static void zapps_work(void *arg) {
 	struct zjob *j = arg;
-	if (j->id[0]) j->err = j->remove ? zapps_remove(j->id) : zapps_install(j->id);
+	if (j->id[0]) j->err = j->remove ? zapps_remove(j->id, j->backend) : zapps_install(j->id, j->backend);
 	zapps_load(&j->got, j->refresh);
 }
 
-static void zapps_start(bool refresh, const char *id, bool remove) {
+static void zapps_start(bool refresh, const char *id, enum zapp_backend backend, bool remove) {
 	if (zapps_busy) {
 		/* a refresh on a slow network must not hold up a tap */
-		if (id) { snprintf(pend_id, sizeof(pend_id), "%s", id); pend_remove = remove; zapps_acting = true; zmc_redraw(); }
+		if (id) {
+			snprintf(pend_id, sizeof(pend_id), "%s", id);
+			pend_backend = backend;
+			pend_remove = remove;
+			zapps_acting = true;
+			zmc_redraw();
+		}
 		return;
 	}
 	zapps_acting = id != NULL;
 	struct zjob *j = calloc(1, sizeof(*j));
 	j->refresh = refresh;
+	j->backend = backend;
 	j->remove = remove;
 	if (id) snprintf(j->id, sizeof(j->id), "%s", id);
 	zapps_busy = true;
@@ -890,7 +913,7 @@ static double draw_zapps(cairo_t *cr) {
 	zmc.pivot_after = "categories";
 	double y = zmc_pivot_next(cr, "ztOS apps", "top", ZMC_ACT_PIVOT, P_TOP);
 	grey(cr);
-	y += zmc_text(cr, "Built by the store from their source and signed. Moderators approve each one.",
+	y += zmc_text(cr, "On-demand ztOS apps and store packages. Install or remove anytime.",
 		FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 12;
 	if (zapps.error[0]) {
 		zmc_accent(cr);
@@ -983,7 +1006,13 @@ static double draw_zapp(cairo_t *cr) {
 			y += zmc_text(cr, say, FONT_REGULAR, 15, MARGIN, y, w) + 10;
 			y = button(cr, MARGIN, y, w, "yes, remove and delete", ACT_ZREMOVE, 1) + 12;
 		} else if (a->installed[0]) {
-			y = button(cr, MARGIN, y, w, "remove", ACT_ZREMOVE, 0) + 12;
+			if (a->desktop && a->desktop[0]) {
+				double half = (w - 12) / 2;
+				button(cr, MARGIN, y, half, "open", ACT_ZOPEN, 0);
+				y = button(cr, MARGIN + half + 12, y, half, "remove", ACT_ZREMOVE, 0) + 12;
+			} else {
+				y = button(cr, MARGIN, y, w, "remove", ACT_ZREMOVE, 0) + 12;
+			}
 		}
 	}
 	return y + 40;
@@ -993,6 +1022,11 @@ static double draw_zapp_more(cairo_t *cr) {
 	if (zapp_shown < 0 || zapp_shown >= zapps.n) return zmc_header(cr, "app");
 	struct zapp *a = &zapps.apps[zapp_shown];
 	double y = detail_head(cr, a->name, "more", "details", P_ZAPP);
+	if (a->size > 0) {
+		char sz[64];
+		human_size(sz, sizeof(sz), a->size);
+		y = zmc_field(cr, y, "download", sz);
+	}
 	y = zmc_field(cr, y, "it asks for", a->permissions[0] ? a->permissions : "nothing");
 	y = zmc_field(cr, y, "licence", a->licence);
 	y = zmc_field(cr, y, "source", a->source);
@@ -1509,12 +1543,18 @@ static void activate(int action, int arg) {
 		break;
 	case ACT_ZAPP:
 		zapp_shown = arg;
+		if (arg >= 0 && arg < zapps.n) snprintf(zapp_shown_id, sizeof(zapp_shown_id), "%s", zapps.apps[arg].id);
 		zapp_confirm = false;
 		zapp_note[0] = 0;
 		zmc_go(P_ZAPP, 1);
 		break;
 	case ACT_ZREFRESH:
-		zapps_start(true, NULL, false);
+		zapps_start(true, NULL, ZAPP_ZTOS, false);
+		break;
+	case ACT_ZOPEN:
+		if (zapp_shown >= 0 && zapp_shown < zapps.n && zapps.apps[zapp_shown].desktop[0]) {
+			launch_desktop(zapps.apps[zapp_shown].desktop);
+		}
 		break;
 	case ACT_ZREMOVE:
 		if (arg == 0) {	/* ask first: the app's data goes with it */
@@ -1524,7 +1564,9 @@ static void activate(int action, int arg) {
 		zapp_confirm = false;
 		/* fall through */
 	case ACT_ZINSTALL:
-		if (zapp_shown >= 0 && zapp_shown < zapps.n) zapps_start(false, zapps.apps[zapp_shown].id, action == ACT_ZREMOVE);
+		if (zapp_shown >= 0 && zapp_shown < zapps.n) {
+			zapps_start(false, zapps.apps[zapp_shown].id, zapps.apps[zapp_shown].backend, action == ACT_ZREMOVE);
+		}
 		break;
 	case ACT_PKG:
 		if (arg >= 0 && arg < n_rows && rows[arg]) {
@@ -1644,7 +1686,7 @@ static bool back(void) {
 
 static void arrived(int page) {
 	if (page == P_TOP || page == P_CATS || page == P_INSTALLED || page == P_ZAPPS) zmc_pivot_changed();
-	if (page == P_ZAPPS && !zapps_loaded) zapps_start(false, NULL, false);
+	if (page == P_ZAPPS && !zapps_loaded) zapps_start(false, NULL, ZAPP_ZTOS, false);
 	if (page == P_INSTALLED) {
 		read_updates();
 		check_aur_updates();
@@ -1739,6 +1781,6 @@ int main(int argc, char **argv) {
 	jobs_init();
 	inst_init(install_changed, install_finished);
 	start_load();
-	zapps_start(false, NULL, false);
+	zapps_start(false, NULL, ZAPP_ZTOS, false);
 	return zmc_run(&app, P_ZAPPS);
 }

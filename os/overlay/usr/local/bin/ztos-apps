@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""ztos-apps: download, verify, install, update, and remove optional ztOS apps."""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+DEFAULT_REPO = "WollyDev24/ztOS"
+DEFAULT_TAG = "apps-latest"
+USER_AGENT = "ztOS-Apps/1.0"
+APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+
+class AppError(Exception):
+    pass
+
+
+def normalize_arch(arch: str) -> str:
+    return {"arm64": "aarch64", "amd64": "x86_64"}.get(arch, arch)
+
+
+def current_arch() -> str:
+    override = os.environ.get("ZTOS_APPS_ARCH", "").strip()
+    if override:
+        return normalize_arch(override)
+    return normalize_arch(platform.machine())
+
+
+def xdg_cache_dir() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME", "").strip()
+    root = Path(base) if base else Path.home() / ".cache"
+    return root / "ztos-apps"
+
+
+def xdg_data_home() -> Path:
+    base = os.environ.get("XDG_DATA_HOME", "").strip()
+    return Path(base) if base else Path.home() / ".local" / "share"
+
+
+def xdg_config_home() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(base) if base else Path.home() / ".config"
+
+
+def apps_base_dir() -> Path:
+    return xdg_data_home() / "ztos" / "optional-apps"
+
+
+def applications_dir() -> Path:
+    return xdg_data_home() / "applications"
+
+
+def icons_dir() -> Path:
+    return xdg_data_home() / "icons" / "hicolor" / "scalable" / "apps"
+
+
+def user_bin_dir() -> Path:
+    return Path.home() / ".local" / "bin"
+
+
+def user_systemd_dir() -> Path:
+    return xdg_config_home() / "systemd" / "user"
+
+
+def read_conf_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip().strip('"').strip("'")
+            if k in ("manifest_url", "repo", "tag") and v:
+                values[k] = v
+    except OSError:
+        pass
+    return values
+
+
+def resolve_manifest_url() -> str:
+    env_url = os.environ.get("ZTOS_APPS_MANIFEST_URL", "").strip()
+    if env_url:
+        return env_url
+
+    conf: dict[str, str] = {}
+    conf.update(read_conf_file(Path("/etc/ztos/apps.conf")))
+    conf.update(read_conf_file(xdg_config_home() / "ztos" / "apps.conf"))
+
+    env_repo = os.environ.get("ZTOS_APPS_REPO", "").strip()
+    env_tag = os.environ.get("ZTOS_APPS_TAG", "").strip()
+    if env_repo or env_tag:
+        repo = env_repo or conf.get("repo", DEFAULT_REPO)
+        tag = env_tag or conf.get("tag", DEFAULT_TAG)
+        return f"https://github.com/{repo}/releases/download/{tag}/manifest.json"
+
+    if "manifest_url" in conf:
+        return conf["manifest_url"]
+
+    repo = conf.get("repo", DEFAULT_REPO)
+    tag = conf.get("tag", DEFAULT_TAG)
+    return f"https://github.com/{repo}/releases/download/{tag}/manifest.json"
+
+
+def parse_semver(ver: str) -> tuple[int, ...]:
+    if not ver:
+        return (0,)
+    core = ver.split("-", 1)[0].split("+", 1)[0]
+    parts: list[int] = []
+    for piece in core.split("."):
+        m = re.match(r"^(\d+)", piece.strip())
+        parts.append(int(m.group(1)) if m else 0)
+    return tuple(parts) if parts else (0,)
+
+
+def is_newer(candidate: str, current: str) -> bool:
+    if not candidate or not current:
+        return False
+    if not candidate[0].isdigit() or not current[0].isdigit():
+        return False
+    a = list(parse_semver(candidate))
+    b = list(parse_semver(current))
+    n = max(len(a), len(b))
+    a.extend([0] * (n - len(a)))
+    b.extend([0] * (n - len(b)))
+    return tuple(a) > tuple(b)
+
+
+def write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def validate_manifest(data: object) -> dict:
+    if not isinstance(data, dict):
+        raise AppError("manifest is not a JSON object")
+    if data.get("schema") != 1:
+        raise AppError(f"unsupported manifest schema: {data.get('schema')!r}")
+    apps = data.get("apps")
+    if not isinstance(apps, list):
+        raise AppError("manifest is missing 'apps' list")
+    for item in apps:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not APP_ID_RE.match(item["id"]):
+            raise AppError("manifest contains an invalid app entry")
+    return data
+
+
+def fetch_url_bytes(url: str, timeout: int = 60) -> bytes:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("https", "http", "file"):
+        raise AppError(f"unsupported URL scheme: {parsed.scheme or 'none'}")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as e:
+        raise AppError(f"could not fetch {url} (HTTP {e.code})") from e
+    except urllib.error.URLError as e:
+        raise AppError(f"could not reach {url}: {e.reason}") from e
+    except OSError as e:
+        raise AppError(f"could not read {url}: {e}") from e
+
+
+def download_to_file(url: str, dest: Path, timeout: int = 120) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("https", "http", "file"):
+        raise AppError(f"unsupported download URL scheme: {parsed.scheme or 'none'}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    h = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    except urllib.error.HTTPError as e:
+        dest.unlink(missing_ok=True)
+        raise AppError(f"download failed (HTTP {e.code})") from e
+    except urllib.error.URLError as e:
+        dest.unlink(missing_ok=True)
+        raise AppError(f"download failed: {e.reason}") from e
+    except OSError as e:
+        dest.unlink(missing_ok=True)
+        raise AppError(f"download failed: {e}") from e
+    return h.hexdigest()
+
+
+def manifest_cache_path() -> Path:
+    return xdg_cache_dir() / "manifest.json"
+
+
+def refresh_manifest() -> dict:
+    url = resolve_manifest_url()
+    raw = fetch_url_bytes(url, timeout=60)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise AppError(f"invalid manifest JSON: {e}") from e
+    validated = validate_manifest(data)
+    write_atomic(manifest_cache_path(), json.dumps(validated, indent=2).encode("utf-8"))
+    return validated
+
+
+def load_cached_manifest() -> dict | None:
+    path = manifest_cache_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return validate_manifest(data)
+    except Exception:
+        return None
+
+
+def read_installed_records() -> dict[str, dict]:
+    records: dict[str, dict] = {}
+    base = apps_base_dir()
+    if not base.is_dir():
+        return records
+    for child in sorted(base.iterdir()):
+        meta = child / "installed.json"
+        if not child.is_dir() or not meta.is_file():
+            continue
+        try:
+            data = json.loads(meta.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("id"), str):
+                records[data["id"]] = data
+        except Exception:
+            continue
+    return records
+
+
+def build_app_view(entry: dict, installed: dict | None, arch: str) -> dict:
+    arches = entry.get("arches") if isinstance(entry.get("arches"), dict) else {}
+    arch_info = arches.get(arch) if isinstance(arches.get(arch), dict) else None
+    inst_ver = installed.get("version", "") if installed else ""
+    remote_ver = entry.get("version", "") or inst_ver
+    update_avail = bool(inst_ver and remote_ver and is_newer(remote_ver, inst_ver))
+    desktop = ""
+    if installed:
+        dpath = installed.get("desktop", "")
+        if dpath and Path(dpath).is_file():
+            desktop = dpath
+    icon_b64 = entry.get("icon_b64", "")
+    if not icon_b64 and installed:
+        ipath = installed.get("icon", "")
+        if ipath and Path(ipath).is_file():
+            try:
+                icon_b64 = base64.b64encode(Path(ipath).read_bytes()).decode("ascii")
+            except OSError:
+                icon_b64 = ""
+    return {
+        "id": entry["id"],
+        "desktop_id": entry.get("desktop_id") or (installed.get("desktop_id", "") if installed else ""),
+        "name": entry.get("name") or (installed.get("name", entry["id"]) if installed else entry["id"]),
+        "summary": entry.get("summary") or (installed.get("summary", "") if installed else ""),
+        "author": entry.get("author") or (installed.get("author", "WollyDev24") if installed else "WollyDev24"),
+        "licence": entry.get("licence") or (installed.get("licence", "") if installed else ""),
+        "source": entry.get("source") or (installed.get("source", "") if installed else ""),
+        "version": remote_ver,
+        "installed": inst_ver,
+        "update": update_avail,
+        "size": int(arch_info.get("size", 0)) if arch_info else 0,
+        "permissions": entry.get("permissions") or (installed.get("permissions", []) if installed else []),
+        "icon_b64": icon_b64,
+        "desktop": desktop,
+        "available": arch_info is not None,
+    }
+
+
+EXTERNAL_SERVICES = {
+    "kdeconnect": ["ztconnectd.service"],
+}
+
+EXTERNAL_DATA_DIRS = {
+    "discord": ["~/.local/share/ztos/data/com.zerone.discord", "~/.cache/ztos/com.zerone.discord"],
+    "youtube": ["~/.local/share/ztyoutube", "~/.cache/ztyoutube"],
+    "kdeconnect": ["~/.config/ztconnect", "~/.local/share/ztconnect"],
+}
+
+
+def _is_under_home(path: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(Path.home().resolve())
+    except OSError:
+        return False
+
+
+def _parse_desktop_entry(path: Path) -> dict[str, str]:
+    vals: dict[str, str] = {}
+    in_entry = False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return vals
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_entry = line == "[Desktop Entry]"
+            continue
+        if in_entry and "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip()
+    return vals
+
+
+def _resolve_exec_path(exec_val: str) -> Path | None:
+    if not exec_val:
+        return None
+    try:
+        tokens = shlex.split(exec_val)
+    except ValueError:
+        tokens = exec_val.split()
+    for tok in tokens:
+        if not tok or tok.startswith("%"):
+            continue
+        if os.path.isabs(tok):
+            p = Path(tok)
+            return p if p.is_file() else None
+        found = shutil.which(tok)
+        return Path(found) if found else None
+    return None
+
+
+def _sdk_binary_version(exe_path: Path) -> str:
+    try:
+        with zipfile.ZipFile(exe_path) as zf:
+            if "ztos.json" in zf.namelist():
+                meta = json.loads(zf.read("ztos.json").decode("utf-8"))
+                ver = str(meta.get("version") or "").strip()
+                if ver:
+                    return ver
+    except Exception:
+        pass
+    return ""
+
+
+def detect_external_install(entry: dict) -> dict | None:
+    desktop_id = str(entry.get("desktop_id") or "").strip()
+    if not desktop_id:
+        return None
+    search_dirs = [
+        applications_dir(),
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+    ]
+    for d in search_dirs:
+        df = d / f"{desktop_id}.desktop"
+        if not df.is_file():
+            continue
+        parsed = _parse_desktop_entry(df)
+        if parsed.get("Hidden", "").lower() == "true" or parsed.get("NoDisplay", "").lower() == "true":
+            return None
+        exe_path = _resolve_exec_path(parsed.get("Exec", ""))
+        if exe_path is None:
+            return None
+        system = not _is_under_home(df)
+        version = _sdk_binary_version(exe_path)
+        if not version:
+            version = "preinstalled" if system else "installed"
+        return {
+            "id": entry["id"],
+            "desktop_id": desktop_id,
+            "version": version,
+            "desktop": str(df),
+            "exec_path": str(exe_path),
+            "external": True,
+            "system": system,
+        }
+    return None
+
+
+def list_apps() -> tuple[str, list[dict]]:
+    arch = current_arch()
+    manifest = load_cached_manifest()
+    installed = read_installed_records()
+    apps: list[dict] = []
+    seen: set[str] = set()
+    if manifest:
+        for entry in manifest.get("apps", []):
+            app_id = entry["id"]
+            seen.add(app_id)
+            rec = installed.get(app_id) or detect_external_install(entry)
+            apps.append(build_app_view(entry, rec, arch))
+    for app_id, rec in installed.items():
+        if app_id not in seen:
+            apps.append(build_app_view({"id": app_id}, rec, arch))
+    index_state = "ok" if manifest else "empty"
+    return index_state, apps
+
+
+def notify_shell() -> None:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    ctl = Path(runtime) / "ztmetro.ctl"
+    try:
+        fd = os.open(ctl, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, b"apps\n")
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def run_systemctl_user(*args: str) -> None:
+    if shutil.which("systemctl") is None:
+        return
+    try:
+        subprocess.run(
+            ["systemctl", "--user", *args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def validate_tar_member(member: tarfile.TarInfo, root: Path) -> None:
+    name = member.name
+    if not name or name == ".":
+        return
+    if name.startswith("/"):
+        raise AppError(f"unsafe archive path: {name}")
+    parts = Path(name).parts
+    if ".." in parts:
+        raise AppError(f"archive path escapes root: {name}")
+    target = (root / name).resolve()
+    root_resolved = root.resolve()
+    if target != root_resolved and not target.is_relative_to(root_resolved):
+        raise AppError(f"archive path escapes root: {name}")
+    if member.issym() or member.islnk():
+        link = Path(member.linkname)
+        if link.is_absolute():
+            raise AppError(f"unsafe archive link: {name} -> {member.linkname}")
+        link_base = root if member.islnk() else target.parent
+        link_target = (link_base / link).resolve()
+        if link_target != root_resolved and not link_target.is_relative_to(root_resolved):
+            raise AppError(f"archive link escapes root: {name} -> {member.linkname}")
+    elif not (member.isdir() or member.isreg()):
+        raise AppError(f"unsupported archive entry type: {name}")
+
+
+def safe_extract_tar_gz(tar_path: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        with tarfile.open(tar_path, "r:gz") as tf:
+            members = tf.getmembers()
+            for m in members:
+                validate_tar_member(m, dest)
+            for m in members:
+                if m.name in ("", "."):
+                    continue
+                tf.extract(m, dest, set_attrs=False)
+    except AppError:
+        raise
+    except (tarfile.TarError, OSError) as e:
+        raise AppError(f"failed extracting package: {e}") from e
+
+
+def check_valid_app_id(app_id: str) -> None:
+    if not APP_ID_RE.match(app_id):
+        raise AppError(f"invalid app id: {app_id!r}")
+
+
+def safe_data_path(raw: str) -> Path | None:
+    home = Path.home().resolve()
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+    if resolved == home or not resolved.is_relative_to(home):
+        return None
+    return resolved
+
+
+def install_app(app_id: str) -> dict:
+    check_valid_app_id(app_id)
+    arch = current_arch()
+    manifest = load_cached_manifest()
+    entry = None
+    if manifest:
+        entry = next((a for a in manifest.get("apps", []) if a["id"] == app_id), None)
+    if entry is None:
+        manifest = refresh_manifest()
+        entry = next((a for a in manifest.get("apps", []) if a["id"] == app_id), None)
+    if entry is None:
+        raise AppError(f"unknown app: {app_id}")
+
+    arches = entry.get("arches") if isinstance(entry.get("arches"), dict) else {}
+    arch_info = arches.get(arch)
+    if not isinstance(arch_info, dict) or not arch_info.get("url") or not arch_info.get("sha256"):
+        raise AppError(f"{entry.get('name', app_id)} is not available for {arch}")
+
+    url = str(arch_info["url"])
+    expected_sha = str(arch_info["sha256"]).lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise AppError("manifest has an invalid sha256 checksum")
+
+    cache_dir = xdg_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    part_path = cache_dir / f"{app_id}-{arch}.tar.gz.part.{os.getpid()}"
+    try:
+        actual_sha = download_to_file(url, part_path, timeout=120)
+        if actual_sha != expected_sha:
+            raise AppError(f"checksum mismatch for {app_id} (expected {expected_sha[:12]}, got {actual_sha[:12]})")
+
+        app_dir = apps_base_dir() / app_id
+        app_dir.parent.mkdir(parents=True, exist_ok=True)
+        prev_record = read_installed_records().get(app_id)
+
+        with tempfile.TemporaryDirectory(prefix=f".{app_id}-stage-", dir=str(app_dir.parent)) as tmp_stage_str:
+            tmp_stage = Path(tmp_stage_str)
+            safe_extract_tar_gz(part_path, tmp_stage)
+
+            bundle_path = tmp_stage / "bundle.json"
+            files_dir = tmp_stage / "files"
+            if not bundle_path.is_file() or not files_dir.is_dir():
+                raise AppError("package archive is missing bundle.json or files/")
+            try:
+                bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                raise AppError(f"invalid bundle.json: {e}") from e
+            if bundle.get("id") != app_id:
+                raise AppError("bundle.json id does not match requested app")
+
+            new_dir = app_dir.parent / f".{app_id}.new.{os.getpid()}"
+            backup_dir = app_dir.parent / f".{app_id}.old.{os.getpid()}"
+            if new_dir.exists():
+                shutil.rmtree(new_dir)
+            new_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                for item in files_dir.iterdir():
+                    dst = new_dir / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, dst, symlinks=True)
+                    else:
+                        shutil.copy2(item, dst)
+                shutil.copy2(bundle_path, new_dir / "bundle.json")
+                icon_src = tmp_stage / "icon.svg"
+                if icon_src.is_file():
+                    shutil.copy2(icon_src, new_dir / "icon.svg")
+
+                exec_name = str(bundle.get("exec") or "")
+                binaries = [str(b) for b in bundle.get("binaries", []) if isinstance(b, str)]
+                optional_binaries = [str(b) for b in bundle.get("optional_binaries", []) if isinstance(b, str)]
+                for b in [*binaries, *optional_binaries, exec_name]:
+                    if not b:
+                        continue
+                    bp = new_dir / b
+                    if bp.is_file():
+                        os.chmod(bp, 0o755)
+
+                exec_target = new_dir / exec_name
+                if not exec_name or not exec_target.is_file():
+                    raise AppError(f"package is missing executable {exec_name!r}")
+
+                # Stop old services before swapping binaries during an upgrade
+                if prev_record:
+                    for svc in prev_record.get("services", []):
+                        unit_name = svc.get("unit", "")
+                        if unit_name:
+                            run_systemctl_user("disable", "--now", unit_name)
+
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                had_existing = app_dir.exists()
+                if had_existing:
+                    os.replace(app_dir, backup_dir)
+                try:
+                    os.replace(new_dir, app_dir)
+                except Exception:
+                    if had_existing and backup_dir.exists() and not app_dir.exists():
+                        os.replace(backup_dir, app_dir)
+                    raise
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+            except Exception:
+                if new_dir.exists():
+                    shutil.rmtree(new_dir, ignore_errors=True)
+                raise
+
+        desktop_id = str(bundle.get("desktop_id") or entry.get("desktop_id") or app_id)
+        icon_dest = icons_dir() / f"{desktop_id}.svg"
+        if (app_dir / "icon.svg").is_file():
+            write_atomic(icon_dest, (app_dir / "icon.svg").read_bytes(), mode=0o644)
+
+        desktop_dest = applications_dir() / f"{desktop_id}.desktop"
+        desktop_lines = [
+            "[Desktop Entry]",
+            "Type=Application",
+            f"Name={bundle.get('name') or entry.get('name') or app_id}",
+            f"Comment={bundle.get('summary') or entry.get('summary') or ''}",
+            f"Exec={app_dir / exec_name}",
+            f"Icon={icon_dest if icon_dest.is_file() else desktop_id}",
+            "Terminal=false",
+            f"StartupWMClass={bundle.get('wm_class') or desktop_id}",
+            f"Categories={bundle.get('categories') or 'Utility;'}",
+            "",
+        ]
+        write_atomic(desktop_dest, "\n".join(desktop_lines).encode("utf-8"), mode=0o644)
+
+        # Clean up previous managed symlinks that are no longer in binaries
+        bin_dir = user_bin_dir()
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        new_symlinks: list[str] = []
+        new_bin_paths = {str(bin_dir / Path(b).name) for b in binaries}
+        if prev_record:
+            for old_link in prev_record.get("symlinks", []):
+                if old_link not in new_bin_paths:
+                    lp = Path(old_link)
+                    if lp.is_symlink():
+                        lp.unlink(missing_ok=True)
+
+        for b in binaries:
+            src = app_dir / b
+            if not src.is_file():
+                continue
+            link_path = bin_dir / Path(b).name
+            if link_path.is_symlink() or not link_path.exists():
+                link_path.unlink(missing_ok=True)
+                os.symlink(src, link_path)
+                new_symlinks.append(str(link_path))
+
+        # Install user systemd services
+        svc_dir = user_systemd_dir()
+        installed_services: list[dict[str, str]] = []
+        services_cfg = bundle.get("services") if isinstance(bundle.get("services"), list) else []
+        new_units = {s.get("unit", "") for s in services_cfg if isinstance(s, dict)}
+        if prev_record:
+            for old_svc in prev_record.get("services", []):
+                old_unit = old_svc.get("unit", "")
+                if old_unit and old_unit not in new_units:
+                    (svc_dir / old_unit).unlink(missing_ok=True)
+
+        for svc in services_cfg:
+            if not isinstance(svc, dict):
+                continue
+            unit_name = str(svc.get("unit") or "")
+            unit_file = str(svc.get("file") or unit_name)
+            exec_binary = str(svc.get("exec_binary") or "")
+            src_unit = app_dir / unit_file
+            if not unit_name or not src_unit.is_file():
+                continue
+            lines = []
+            for line in src_unit.read_text(encoding="utf-8").splitlines():
+                if line.startswith("ExecStart=") and exec_binary:
+                    lines.append(f"ExecStart={app_dir / exec_binary}")
+                else:
+                    lines.append(line)
+            unit_dest = svc_dir / unit_name
+            if unit_dest.is_symlink() and os.readlink(unit_dest) == "/dev/null":
+                unit_dest.unlink(missing_ok=True)
+                run_systemctl_user("unmask", unit_name)
+            write_atomic(unit_dest, ("\n".join(lines) + "\n").encode("utf-8"), mode=0o644)
+            installed_services.append({"unit": unit_name, "path": str(unit_dest)})
+
+        if installed_services or (prev_record and prev_record.get("services")):
+            run_systemctl_user("daemon-reload")
+            for svc in installed_services:
+                run_systemctl_user("enable", "--now", svc["unit"])
+
+        installed_rec = {
+            "id": app_id,
+            "desktop_id": desktop_id,
+            "name": bundle.get("name") or entry.get("name") or app_id,
+            "summary": bundle.get("summary") or entry.get("summary") or "",
+            "author": bundle.get("author") or entry.get("author") or "WollyDev24",
+            "licence": bundle.get("licence") or entry.get("licence") or "",
+            "source": bundle.get("source") or entry.get("source") or "",
+            "permissions": bundle.get("permissions") or entry.get("permissions") or [],
+            "version": str(bundle.get("version") or entry.get("version") or ""),
+            "arch": arch,
+            "sha256": expected_sha,
+            "desktop": str(desktop_dest),
+            "icon": str(icon_dest) if icon_dest.is_file() else "",
+            "symlinks": new_symlinks,
+            "services": installed_services,
+            "data_dirs": bundle.get("data_dirs") or entry.get("data_dirs") or [],
+        }
+        write_atomic(app_dir / "installed.json", json.dumps(installed_rec, indent=2).encode("utf-8"))
+        notify_shell()
+        return installed_rec
+    finally:
+        part_path.unlink(missing_ok=True)
+
+
+def remove_app(app_id: str, keep_data: bool = False) -> dict:
+    check_valid_app_id(app_id)
+    app_dir = apps_base_dir() / app_id
+    records = read_installed_records()
+    rec = records.get(app_id)
+    if not rec and not app_dir.exists():
+        manifest = load_cached_manifest()
+        entry = next((a for a in (manifest or {}).get("apps", []) if a["id"] == app_id), None)
+        ext = detect_external_install(entry) if entry else None
+        if not ext:
+            raise AppError(f"{app_id} is not installed")
+        desktop_id = ext["desktop_id"]
+        if ext["system"]:
+            # Shadow system-installed .desktop without needing root
+            hide_text = "[Desktop Entry]\nType=Application\nHidden=true\nNoDisplay=true\n"
+            write_atomic(applications_dir() / f"{desktop_id}.desktop", hide_text.encode("utf-8"), mode=0o644)
+            units = list(EXTERNAL_SERVICES.get(app_id, []))
+            for svc in (entry or {}).get("services", []):
+                if isinstance(svc, dict) and svc.get("unit") and svc["unit"] not in units:
+                    units.append(svc["unit"])
+            for unit_name in units:
+                if (Path("/usr/lib/systemd/user") / unit_name).exists() or (Path("/etc/systemd/user") / unit_name).exists():
+                    run_systemctl_user("disable", "--now", unit_name)
+                    run_systemctl_user("mask", unit_name)
+        else:
+            df = Path(ext["desktop"])
+            if df.exists() and _is_under_home(df):
+                df.unlink(missing_ok=True)
+            icon_p = icons_dir() / f"{desktop_id}.svg"
+            if icon_p.exists() and _is_under_home(icon_p):
+                icon_p.unlink(missing_ok=True)
+            exe_p = Path(ext["exec_path"])
+            if exe_p.is_file() and _is_under_home(exe_p):
+                exe_p.unlink(missing_ok=True)
+
+        if not keep_data:
+            data_dirs = (entry or {}).get("data_dirs") or EXTERNAL_DATA_DIRS.get(app_id, [])
+            for raw_dir in data_dirs:
+                target = safe_data_path(str(raw_dir))
+                if target is not None and target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+
+        notify_shell()
+        return {"id": app_id, "removed": True, "keep_data": keep_data}
+
+    rec = rec or {"id": app_id}
+
+    services = rec.get("services", [])
+    for svc in services:
+        unit_name = svc.get("unit", "")
+        unit_path = svc.get("path", "")
+        if unit_name:
+            run_systemctl_user("disable", "--now", unit_name)
+        if unit_path:
+            Path(unit_path).unlink(missing_ok=True)
+    if services:
+        run_systemctl_user("daemon-reload")
+
+    for link in rec.get("symlinks", []):
+        lp = Path(link)
+        if lp.is_symlink():
+            lp.unlink(missing_ok=True)
+
+    for key in ("desktop", "icon"):
+        p = rec.get(key, "")
+        if p:
+            Path(p).unlink(missing_ok=True)
+
+    if app_dir.exists():
+        shutil.rmtree(app_dir)
+
+    if not keep_data:
+        for raw_dir in rec.get("data_dirs", []):
+            target = safe_data_path(str(raw_dir))
+            if target is not None and target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+
+    notify_shell()
+    return {"id": app_id, "removed": True, "keep_data": keep_data}
+
+
+def output_json(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_mode = "--json" in raw_argv
+
+    parser = argparse.ArgumentParser(
+        prog="ztos-apps",
+        description="Manage optional downloadable ztOS apps.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_refresh = sub.add_parser("refresh", help="Fetch the latest app manifest")
+    p_refresh.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_list = sub.add_parser("list", help="List available and installed apps")
+    p_list.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_info = sub.add_parser("info", help="Show details for one app")
+    p_info.add_argument("id")
+    p_info.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_install = sub.add_parser("install", help="Download and install an app")
+    p_install.add_argument("id")
+    p_install.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_update = sub.add_parser("update", help="Update one or all installed apps")
+    p_update.add_argument("id", nargs="?")
+    p_update.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_remove = sub.add_parser("remove", help="Remove an installed app")
+    p_remove.add_argument("id")
+    p_remove.add_argument("--keep-data", action="store_true", help="Keep app data directories")
+    p_remove.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    try:
+        if json_mode:
+            # Capture argparse errors so --json always prints valid JSON to stdout
+            old_stderr = sys.stderr
+            try:
+                args = parser.parse_args(raw_argv)
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else 2
+                if code != 0:
+                    output_json({"ok": False, "error": {"message": "invalid arguments"}})
+                    return code
+                return 0
+            finally:
+                sys.stderr = old_stderr
+        else:
+            args = parser.parse_args(raw_argv)
+
+        if not args.cmd:
+            if json_mode:
+                output_json({"ok": False, "error": {"message": "missing subcommand"}})
+                return 2
+            parser.print_help()
+            return 2
+
+        if args.cmd == "refresh":
+            manifest = refresh_manifest()
+            if json_mode:
+                output_json({"ok": True, "apps": len(manifest.get("apps", []))})
+            else:
+                print(f"Refreshed manifest ({len(manifest.get('apps', []))} apps)")
+            return 0
+
+        if args.cmd == "list":
+            index_state, apps = list_apps()
+            if json_mode:
+                output_json({"ok": True, "index": index_state, "apps": apps, "revoked": []})
+            else:
+                if not apps:
+                    print("No apps cached. Run: ztos-apps refresh")
+                for a in apps:
+                    status = "update available" if a["update"] else (f"installed {a['installed']}" if a["installed"] else "not installed")
+                    print(f"{a['id']:12s} {a['version']:8s} [{status}] - {a['summary']}")
+            return 0
+
+        if args.cmd == "info":
+            check_valid_app_id(args.id)
+            _, apps = list_apps()
+            hit = next((a for a in apps if a["id"] == args.id), None)
+            if hit is None:
+                refresh_manifest()
+                _, apps = list_apps()
+                hit = next((a for a in apps if a["id"] == args.id), None)
+            if hit is None:
+                raise AppError(f"unknown app: {args.id}")
+            if json_mode:
+                output_json({"ok": True, "app": hit})
+            else:
+                for k in ("id", "name", "version", "installed", "summary", "author", "licence", "source"):
+                    print(f"{k}: {hit.get(k, '')}")
+                print(f"permissions: {', '.join(hit.get('permissions', [])) or 'none'}")
+                print(f"size: {hit.get('size', 0)} bytes")
+            return 0
+
+        if args.cmd == "install":
+            rec = install_app(args.id)
+            if json_mode:
+                output_json({"ok": True, "installed": rec})
+            else:
+                print(f"Installed {rec['name']} {rec['version']} -> {rec['desktop']}")
+            return 0
+
+        if args.cmd == "update":
+            refresh_manifest()
+            _, apps = list_apps()
+            if args.id:
+                check_valid_app_id(args.id)
+                targets = [a for a in apps if a["id"] == args.id]
+                if not targets:
+                    raise AppError(f"unknown app: {args.id}")
+                if not targets[0]["installed"]:
+                    raise AppError(f"{args.id} is not installed")
+                updated = [install_app(args.id)] if targets[0]["update"] else []
+            else:
+                updated = [install_app(a["id"]) for a in apps if a["installed"] and a["update"]]
+            if json_mode:
+                output_json({"ok": True, "updated": [u["id"] for u in updated]})
+            else:
+                if updated:
+                    print("Updated: " + ", ".join(f"{u['id']} {u['version']}" for u in updated))
+                else:
+                    print("Everything is up to date.")
+            return 0
+
+        if args.cmd == "remove":
+            res = remove_app(args.id, keep_data=args.keep_data)
+            if json_mode:
+                output_json({"ok": True, **res})
+            else:
+                print(f"Removed {args.id}")
+            return 0
+
+        raise AppError(f"unknown command: {args.cmd}")
+
+    except AppError as e:
+        if json_mode:
+            output_json({"ok": False, "error": {"message": str(e)}})
+        else:
+            print(f"ztos-apps: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        if json_mode:
+            output_json({"ok": False, "error": {"message": str(e)}})
+        else:
+            print(f"ztos-apps: unexpected error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

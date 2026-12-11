@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "apps": [
+    {
+      "id": "discord",
+      "desktop_id": "com.zerone.discord",
+      "name": "Discord",
+      "version": "1.0.0",
+      "summary": "Native Metro Discord client for ztOS",
+      "author": "WollyDev24",
+      "licence": "GPL-2.0-or-later",
+      "source": "https://github.com/WollyDev24/ztOS/tree/main/apps/discord",
+      "permissions": ["network", "notifications", "audio"],
+      "type": "sdk",
+      "dir": "apps/discord",
+      "icon": "icon.svg",
+      "exec": "com.zerone.discord",
+      "wm_class": "ztos.com.zerone.discord",
+      "categories": "Network;Chat;",
+      "binaries": ["com.zerone.discord"],
+      "services": [],
+      "data_dirs": [
+        "~/.local/share/ztos/data/com.zerone.discord",
+        "~/.cache/ztos/com.zerone.discord"
+      ]
+    },
+    {
+      "id": "youtube",
+      "desktop_id": "ztyoutube",
+      "name": "YouTube",
+      "version": "1.0.0",
+      "summary": "Watch and download YouTube videos",
+      "author": "WollyDev24",
+      "licence": "GPL-2.0-or-later",
+      "source": "https://github.com/WollyDev24/ztOS/tree/main/apps/youtube",
+      "permissions": ["network", "audio", "files.downloads"],
+      "type": "make",
+      "dir": "apps/youtube",
+      "icon": "ztyoutube.svg",
+      "exec": "ztyoutube",
+      "wm_class": "ztyoutube",
+      "categories": "AudioVideo;Video;",
+      "binaries": ["ztyoutube", "ztyoutube-backend"],
+      "optional_binaries": ["ztyoutube-login"],
+      "services": [],
+      "data_dirs": [
+        "~/.local/share/ztyoutube",
+        "~/.cache/ztyoutube"
+      ]
+    },
+    {
+      "id": "kdeconnect",
+      "desktop_id": "ztconnect",
+      "name": "KDE Connect",
+      "version": "1.0.0",
+      "summary": "Connect your phone to your laptop",
+      "author": "WollyDev24",
+      "licence": "GPL-2.0-or-later",
+      "source": "https://github.com/WollyDev24/ztOS/tree/main/apps/kdeconnect",
+      "permissions": ["network", "notifications", "background"],
+      "type": "make",
+      "dir": "apps/kdeconnect",
+      "icon": "ztconnect.svg",
+      "exec": "ztconnect",
+      "wm_class": "ztconnect",
+      "categories": "Utility;Network;",
+      "binaries": ["ztconnect", "ztconnectd"],
+      "services": [
+        {
+          "unit": "ztconnectd.service",
+          "file": "ztconnectd.service",
+          "exec_binary": "ztconnectd"
+        }
+      ],
+      "data_dirs": [
+        "~/.config/ztconnect",
+        "~/.local/share/ztconnect"
+      ]
+    }
+  ]
+}

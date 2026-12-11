@@ -1,5 +1,5 @@
 # Builds on the phone itself (aarch64 Arch Linux ARM, wlroots 0.20).
-PKGS = wlroots-0.20 wayland-server xkbcommon cairo pangocairo librsvg-2.0 gdk-pixbuf-2.0 pixman-1 libdrm egl glesv2
+PKGS = wlroots-0.20 wayland-server xkbcommon cairo pangocairo librsvg-2.0 gdk-pixbuf-2.0 pixman-1 libdrm egl glesv2 libturbojpeg
 APP_PKGS = xkbcommon wayland-client wayland-egl egl glesv2 cairo pangocairo gdk-pixbuf-2.0
 WP := $(shell pkg-config --variable=pkgdatadir wayland-protocols)
 XDG := $(WP)/stable/xdg-shell/xdg-shell.xml
@@ -19,7 +19,7 @@ $(info removed programs built for another machine, to build them here: $(FOREIGN
 endif
 
 all: auth/ztos-polkit-agent sounds/ztos-sounds ztmetro apps/ztapps settings/ztsettings devtest/zrndevtest devices/ztdevices perfd/zrnperfd touchkeyd/ztos-touchkeyd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd \
-	coru/ztoscoru notifyd/ztnotifyd phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles gallery/ztgallery youtube/ztyoutube splash/ztos-splash \
+	coru/ztoscoru notifyd/ztnotifyd phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles gallery/ztgallery splash/ztos-splash \
 	store/ztstore power/ztpower camera/ztcamera sound/ztsound osial/ztosial \
 	passcoded/zrn-passcoded passcoded/zrn-passcode keyring/zrn-keyring
 
@@ -45,7 +45,7 @@ ZTMETRO_VERSION := $(shell tr -d ' \n' < VERSION 2>/dev/null)
 ZTMETRO_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
 VERSION_FLAGS = -DZTMETRO_VERSION='"$(ZTMETRO_VERSION)"' -DZTMETRO_COMMIT='"$(ZTMETRO_COMMIT)"'
 
-ztmetro: ztmetro.c auth/prompt.c $(wildcard desk/*.c desk/*.h) xdg-shell-protocol.h VERSION $(RETRO_DEPS) $(DM_WRAP)
+ztmetro: ztmetro.c mirror.c auth/prompt.c $(wildcard desk/*.c desk/*.h) xdg-shell-protocol.h VERSION $(RETRO_DEPS) $(DM_WRAP)
 	$(CC) $(CFLAGS) $(WARN) -DWLR_USE_UNSTABLE -I. $(VERSION_FLAGS) $(shell pkg-config --cflags $(PKGS)) $(IAL_FLAGS) \
 		-o $@ ztmetro.c $(RETRO) $(DM_WRAP) $(DM_WRAP_LDFLAGS) $(shell pkg-config --libs $(PKGS)) $(IAL_LIBS) -lm -lpthread
 
@@ -108,14 +108,6 @@ files/ztfiles: files/ztfiles.c $(CORE_DEPS)
 # Photo gallery: grid + viewer, also registered as image/* handler for ztfiles.
 gallery/ztgallery: gallery/ztgallery.c $(CORE_DEPS)
 	$(APP_BUILD) $(shell pkg-config --cflags gdk-pixbuf-2.0 gio-2.0) -o $@ gallery/ztgallery.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gdk-pixbuf-2.0 gio-2.0) -lm
-
-# YouTube Metro client: InnerTube + TV code / browser cookie login + mpv playback.
-youtube/ztyoutube: youtube/ztyoutube.c $(CORE_DEPS)
-	$(APP_BUILD) $(shell pkg-config --cflags gdk-pixbuf-2.0 mpv) -o $@ youtube/ztyoutube.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gdk-pixbuf-2.0 mpv) -lEGL -lGLESv2 -lm
-
-youtube/ztyoutube-login: youtube/ztyoutube-login.c browser/webview.c browser/webview.h browser/linux-dmabuf-v1-client-protocol.h browser/linux-dmabuf-v1-protocol.c $(CORE_DEPS)
-	$(APP_BUILD) -Ibrowser $(shell pkg-config --cflags $(BROWSER_PKGS)) -o $@ youtube/ztyoutube-login.c browser/webview.c browser/linux-dmabuf-v1-protocol.c $(CORE) $(APP_LIBS) \
-		$(shell pkg-config --libs $(BROWSER_PKGS))
 
 # OSIAL Management: ztOSIAL's interfaces, whether they answer, and the device's capabilities
 osial/ztosial: osial/ztosial.c $(CORE_DEPS)
@@ -208,6 +200,8 @@ check-store:
 	cd store && for t in json repo appstream aur sections; do \
 		$(CC) -std=c11 -Wall -o /tmp/ztstore-test-$$t tests/test_$$t.c util.c json.c pkg.c repo.c appstream.c aur.c sections.c -lz && \
 		/tmp/ztstore-test-$$t || exit 1; done
+	cd store && $(CC) -std=c11 -Wall -o /tmp/ztstore-test-ztapps tests/test_ztapps.c util.c json.c ztapps.c -lz && \
+		/tmp/ztstore-test-ztapps
 
 # ztOSCOR-U (ztOS Central Operations Register Unit): starts every component
 # with the system, watches them, and reports what fails
@@ -265,10 +259,6 @@ install: check-arch
 	install -Dm755 gallery/ztgallery /usr/local/bin/ztgallery
 	install -Dm644 gallery/ztgallery.desktop /usr/local/share/applications/ztgallery.desktop
 	install -Dm644 gallery/ztgallery.svg /usr/local/share/icons/hicolor/scalable/apps/ztgallery.svg
-	install -Dm755 youtube/ztyoutube /usr/local/bin/ztyoutube
-	install -Dm755 youtube/ztyoutube-backend /usr/local/libexec/ztyoutube-backend
-	install -Dm644 youtube/ztyoutube.desktop /usr/local/share/applications/ztyoutube.desktop
-	install -Dm644 youtube/ztyoutube.svg /usr/local/share/icons/hicolor/scalable/apps/ztyoutube.svg
 	install -Dm755 sound/ztsound /usr/local/bin/ztsound
 	install -Dm644 sound/ztsound.desktop /usr/local/share/applications/ztsound.desktop
 	install -Dm644 sound/ztsound.svg /usr/local/share/icons/hicolor/scalable/apps/ztsound.svg
@@ -336,7 +326,7 @@ install-desktop: $(DESKTOP)
 
 clean:
 	rm -f sound/ztsound osial/ztosial auth/ztos-polkit-agent sounds/ztos-sounds ztmetro apps/ztapps xdg-shell-protocol.h settings/ztsettings devtest/zrndevtest devices/ztdevices power/ztpower perfd/zrnperfd passcoded/zrn-passcoded passcoded/zrn-passcode touchkeyd/ztos-touchkeyd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd coru/ztoscoru notifyd/ztnotifyd splash/ztos-splash \
-		phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles gallery/ztgallery youtube/ztyoutube youtube/ztyoutube-login store/ztstore camera/ztcamera core/viewporter-protocol.c core/viewporter-client-protocol.h \
+		phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles gallery/ztgallery store/ztstore camera/ztcamera core/viewporter-protocol.c core/viewporter-client-protocol.h \
 		core/xdg-shell-client-protocol.h core/xdg-shell-protocol.c
 
 # Uses a private Wayland seat; does not touch the running compositor or display.

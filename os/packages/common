@@ -46,6 +46,8 @@ noto-fonts-emoji
 libpulse
 ttf-dejavu
 wl-clipboard
+# remote screen mirroring & control over VNC (scripts/s8p-mirror.sh)
+wayvnc
 wpewebkit
 # the browser's audio and video (WebKit plays media through GStreamer)
 gst-plugins-base
@@ -64,7 +66,7 @@ wayland freetype2 harfbuzz fontconfig libpng libglvnd
 python-cryptography
 libsodium openssl sqlite zlib curl systemd-libs
 
-# ztCord (apps/ztcord): Discord JSON, images/GIF/WebP and video decoding
+# optional ztOS apps (on-demand): KDE Connect JSON & media decoding libraries
 jansson libwebp giflib ffmpeg libjpeg-turbo
 
 # the SDK: apps in Python and Qt
