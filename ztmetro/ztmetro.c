@@ -103,6 +103,8 @@
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_text_input_v3.h>
 #include <wlr/types/wlr_screencopy_v1.h>
+#include <wlr/types/wlr_virtual_keyboard_v1.h>
+#include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_viewporter.h>
@@ -1199,6 +1201,9 @@ struct zt_server {
 	struct wlr_xdg_shell *xdg_shell;
 	struct wlr_xdg_decoration_manager_v1 *deco_mgr;
 	struct wlr_text_input_manager_v3 *text_input_mgr;
+	struct wlr_screencopy_manager_v1 *screencopy_mgr;
+	struct wlr_virtual_pointer_manager_v1 *virtual_pointer_mgr;
+	struct wlr_virtual_keyboard_manager_v1 *virtual_keyboard_mgr;
 	struct wl_list toplevels;
 	struct wl_list decorations;
 	struct wl_list text_inputs;
@@ -1270,8 +1275,9 @@ struct zt_server {
 
 	struct wl_event_source *clock_timer;
 
-	struct wl_listener new_output, new_input, new_xdg_toplevel, new_xdg_popup,
-		new_decoration, new_text_input, new_surface, request_set_selection;
+	struct wl_listener new_output, new_input, new_virtual_pointer, new_virtual_keyboard,
+		new_xdg_toplevel, new_xdg_popup, new_decoration, new_text_input, new_surface,
+		request_set_selection;
 
 	/* ---- Desktop Mode (desk/) ---- */
 	bool desk_avail;		/* config mode = tablet|desktop: the toggle exists */
@@ -1503,6 +1509,7 @@ static const struct {
 	{ "ztgallery", true },
 	{ "ztyoutube", true },
 	{ "ztyoutube-login", true },
+	{ "ztconnect", true },
 	{ "ztpower", true },
 	{ "ztsound", true },
 	{ "ztcontacts", true },
@@ -18843,6 +18850,10 @@ static void tablet_destroy(struct wl_listener *listener, void *data) {
 static void pointer_destroy(struct wl_listener *listener, void *data) {
 	struct zt_pointer_device *device = wl_container_of(listener, device, destroy);
 	if (device->server->ptr_dev == device) {
+		if (device->server->pointer_down) {
+			device->server->pointer_down = false;
+			touch_end(device->server, POINTER_TOUCH_ID, now_ms(), true);
+		}
 		device->server->ptr_dev = NULL;
 		ptr_hide(device->server);	/* (that mouse unplugged) */
 	}
@@ -19843,7 +19854,9 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
     if (server->auth_active) {
         if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
             char text[64] = "";
-            xkb_state_key_get_utf8(keyboard->wlr_keyboard->xkb_state, event->keycode+8, text, sizeof(text));
+            if (keyboard->wlr_keyboard->xkb_state) {
+                xkb_state_key_get_utf8(keyboard->wlr_keyboard->xkb_state, event->keycode+8, text, sizeof(text));
+            }
             auth_input(server, event->keycode, text);
         }
         return;
@@ -19870,6 +19883,59 @@ static void set_default_keymap(struct wlr_keyboard *keyboard) {
 	xkb_context_unref(context);
 }
 
+static void add_pointer_device(struct zt_server *server, struct wlr_pointer *wlr_pointer,
+		struct wlr_input_device *device, const char *kind) {
+	struct zt_pointer_device *pointer = calloc(1, sizeof(*pointer));
+	pointer->server = server;
+	pointer->pointer = wlr_pointer;
+	pointer->motion.notify = pointer_motion;
+	wl_signal_add(&pointer->pointer->events.motion, &pointer->motion);
+	pointer->motion_absolute.notify = pointer_motion_absolute;
+	wl_signal_add(&pointer->pointer->events.motion_absolute, &pointer->motion_absolute);
+	pointer->button.notify = pointer_button;
+	wl_signal_add(&pointer->pointer->events.button, &pointer->button);
+	pointer->axis.notify = pointer_axis;	/* the wheel (desk/desk-mode.c) */
+	wl_signal_add(&pointer->pointer->events.axis, &pointer->axis);
+	pointer->frame.notify = pointer_frame;
+	wl_signal_add(&pointer->pointer->events.frame, &pointer->frame);
+	pointer->destroy.notify = pointer_destroy;
+	wl_signal_add(&device->events.destroy, &pointer->destroy);
+	wlr_log(WLR_INFO, "%s, used as a finger: %s", kind, device->name ? device->name : "(unnamed)");
+}
+
+static void add_keyboard_device(struct zt_server *server, struct wlr_keyboard *wlr_keyboard,
+		struct wlr_input_device *device, bool is_virtual) {
+	struct zt_keyboard *keyboard = calloc(1, sizeof(*keyboard));
+	keyboard->server = server;
+	keyboard->wlr_keyboard = wlr_keyboard;
+	if (!is_virtual || !wlr_keyboard->keymap) {
+		set_default_keymap(wlr_keyboard);
+	}
+	wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600);
+	keyboard->modifiers.notify = keyboard_handle_modifiers;
+	wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
+	keyboard->key.notify = keyboard_handle_key;
+	wl_signal_add(&wlr_keyboard->events.key, &keyboard->key);
+	keyboard->destroy.notify = keyboard_handle_destroy;
+	wl_signal_add(&device->events.destroy, &keyboard->destroy);
+	wl_list_insert(&server->keyboards, &keyboard->link);
+	wlr_log(WLR_INFO, "%s: %s", is_virtual ? "virtual keys" : "keys",
+		device->name ? device->name : "(unnamed)");
+}
+
+static void server_new_virtual_pointer(struct wl_listener *listener, void *data) {
+	struct zt_server *server = wl_container_of(listener, server, new_virtual_pointer);
+	struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
+	add_pointer_device(server, &event->new_pointer->pointer,
+		&event->new_pointer->pointer.base, "virtual pointer");
+}
+
+static void server_new_virtual_keyboard(struct wl_listener *listener, void *data) {
+	struct zt_server *server = wl_container_of(listener, server, new_virtual_keyboard);
+	struct wlr_virtual_keyboard_v1 *vkb = data;
+	add_keyboard_device(server, &vkb->keyboard, &vkb->keyboard.base, true);
+}
+
 static void server_new_input(struct wl_listener *listener, void *data) {
 	struct zt_server *server = wl_container_of(listener, server, new_input);
 	struct wlr_input_device *device = data;
@@ -19891,22 +19957,7 @@ static void server_new_input(struct wl_listener *listener, void *data) {
 		wl_signal_add(&device->events.destroy, &touch->destroy);
 		wlr_log(WLR_INFO, "touch device: %s", device->name);
 	} else if (device->type == WLR_INPUT_DEVICE_POINTER) {
-		struct zt_pointer_device *pointer = calloc(1, sizeof(*pointer));
-		pointer->server = server;
-		pointer->pointer = wlr_pointer_from_input_device(device);
-		pointer->motion.notify = pointer_motion;
-		wl_signal_add(&pointer->pointer->events.motion, &pointer->motion);
-		pointer->motion_absolute.notify = pointer_motion_absolute;
-		wl_signal_add(&pointer->pointer->events.motion_absolute, &pointer->motion_absolute);
-		pointer->button.notify = pointer_button;
-		wl_signal_add(&pointer->pointer->events.button, &pointer->button);
-		pointer->axis.notify = pointer_axis;	/* the wheel (desk/desk-mode.c) */
-		wl_signal_add(&pointer->pointer->events.axis, &pointer->axis);
-		pointer->frame.notify = pointer_frame;
-		wl_signal_add(&pointer->pointer->events.frame, &pointer->frame);
-		pointer->destroy.notify = pointer_destroy;
-		wl_signal_add(&device->events.destroy, &pointer->destroy);
-		wlr_log(WLR_INFO, "pointer, used as a finger: %s", device->name);
+		add_pointer_device(server, wlr_pointer_from_input_device(device), device, "pointer");
 	} else if (device->type == WLR_INPUT_DEVICE_TABLET) {
 		struct zt_tablet_device *tablet = calloc(1, sizeof(*tablet));
 		tablet->server = server;
@@ -19919,20 +19970,7 @@ static void server_new_input(struct wl_listener *listener, void *data) {
 		wl_signal_add(&device->events.destroy, &tablet->destroy);
 		wlr_log(WLR_INFO, "pen, its tip used as a finger: %s", device->name);
 	} else if (device->type == WLR_INPUT_DEVICE_KEYBOARD) {
-		struct wlr_keyboard *wlr_keyboard = wlr_keyboard_from_input_device(device);
-		struct zt_keyboard *keyboard = calloc(1, sizeof(*keyboard));
-		keyboard->server = server;
-		keyboard->wlr_keyboard = wlr_keyboard;
-		set_default_keymap(wlr_keyboard);
-		wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600);
-		keyboard->modifiers.notify = keyboard_handle_modifiers;
-		wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
-		keyboard->key.notify = keyboard_handle_key;
-		wl_signal_add(&wlr_keyboard->events.key, &keyboard->key);
-		keyboard->destroy.notify = keyboard_handle_destroy;
-		wl_signal_add(&device->events.destroy, &keyboard->destroy);
-		wl_list_insert(&server->keyboards, &keyboard->link);
-		wlr_log(WLR_INFO, "keys: %s", device->name);
+		add_keyboard_device(server, wlr_keyboard_from_input_device(device), device, false);
 	}
 }
 
@@ -20371,6 +20409,8 @@ static void plane_find_surface(struct wlr_surface *surface, int sx, int sy, void
 	}
 }
 
+static bool mirror_active(void);
+
 /* The page goes on a display plane when nothing of the shell's is drawn over
  * it, the app is at rest in front, and every pixel the GPU would draw of it
  * is drawn unchanged (no dimming tint): then a scroll frame is a plane flip,
@@ -20382,6 +20422,8 @@ static bool plane_pick(struct zt_server *server, struct zt_toplevel *app, const 
 	const char *why = NULL;
 #define PLANE_NO(reason) do { why = reason; goto no; } while (0)
 	if (server->plane_off || getenv("ZTMETRO_NO_PLANE")) PLANE_NO("off");
+	if (mirror_active()) PLANE_NO("mirror active");
+	if (server->screencopy_mgr && !wl_list_empty(&server->screencopy_mgr->frames)) PLANE_NO("screencopy active");
 	if (g_panel_turn) PLANE_NO("the panel is turned");
 	/* (the plane cannot turn: a turned page is the GPU's) */
 	if (server->orient != 0 || !server->frame_ident) PLANE_NO("turned");
@@ -23113,6 +23155,7 @@ static void nav_bar_draw(struct zt_server *server, float angle) {
 }
 
 #include "desk/desk-tiling-draw.c"
+#include "mirror.c"
 
 static void render_frame(struct zt_server *server) {
 	struct wlr_output *output = server->output->wlr_output;
@@ -24175,6 +24218,7 @@ static void render_frame(struct zt_server *server) {
 	}
 	view_end(server);
 	touches_draw(server);	/* the touch map, or show_touches' dots: over everything */
+	mirror_capture(server, fbo, OUT_W(output), OUT_H(output), now);
 	/* the colour temperature and the software brightness are not drawn here:
 	 * every quad is multiplied by them as it is drawn (frame_tint) */
 
@@ -24373,8 +24417,18 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	/* nothing damaged and nothing moving: no frame, and no further wake-ups */
 	bool wanted = server->frame_wanted;
 	server->frame_wanted = false;
+	bool screencopy_now = false;
+	if (server->screencopy_mgr) {
+		struct wlr_screencopy_frame_v1 *sc;
+		wl_list_for_each(sc, &server->screencopy_mgr->frames, link) {
+			if (sc->output == output->wlr_output && sc->buffer && !sc->with_damage) {
+				screencopy_now = true;
+				break;
+			}
+		}
+	}
 	if (wanted || server->dirty || server->moving || app_live || drag_live || loading_active(server) ||
-			animating(server, NULL)) {
+			animating(server, NULL) || screencopy_now) {
 		render_frame(server);
 	}
 	if (app_live || drag_live) {
@@ -25153,9 +25207,15 @@ int main(int argc, char *argv[]) {
 	server.deco_mgr = wlr_xdg_decoration_manager_v1_create(server.wl_display);
 	server.new_decoration.notify = server_new_decoration;
 	wl_signal_add(&server.deco_mgr->events.new_toplevel_decoration, &server.new_decoration);
-	/* screenshots (grim): how the shell's look is checked on the phone */
-	wlr_screencopy_manager_v1_create(server.wl_display);
+	/* screenshots (grim) and remote mirroring (wayvnc) */
+	server.screencopy_mgr = wlr_screencopy_manager_v1_create(server.wl_display);
 	wlr_xdg_output_manager_v1_create(server.wl_display, server.output_layout);
+	server.virtual_pointer_mgr = wlr_virtual_pointer_manager_v1_create(server.wl_display);
+	server.new_virtual_pointer.notify = server_new_virtual_pointer;
+	wl_signal_add(&server.virtual_pointer_mgr->events.new_virtual_pointer, &server.new_virtual_pointer);
+	server.virtual_keyboard_mgr = wlr_virtual_keyboard_manager_v1_create(server.wl_display);
+	server.new_virtual_keyboard.notify = server_new_virtual_keyboard;
+	wl_signal_add(&server.virtual_keyboard_mgr->events.new_virtual_keyboard, &server.new_virtual_keyboard);
 	server.text_input_mgr = wlr_text_input_manager_v3_create(server.wl_display);
 	server.new_text_input.notify = server_new_text_input;
 	wl_signal_add(&server.text_input_mgr->events.new_text_input, &server.new_text_input);
@@ -25197,6 +25257,7 @@ int main(int argc, char *argv[]) {
 
     setenv("SUDO_ASKPASS", "/usr/local/bin/ztos-askpass", 1);
 	ctl_init(&server);
+	mirror_init(&server);
     auth_init(&server);
     run_detached("ztos-polkit-agent", NULL, NULL, NULL);
 	run_detached("/usr/local/bin/ztos-sounds", NULL, NULL, NULL);
