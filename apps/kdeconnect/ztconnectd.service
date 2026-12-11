@@ -1,0 +1,12 @@
+[Unit]
+Description=ztOS KDE Connect daemon
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ztconnectd
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

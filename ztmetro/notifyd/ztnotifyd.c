@@ -172,6 +172,10 @@ static int method_notify(sd_bus_message *m, void *userdata, sd_bus_error *error)
 		shell_tell("%s %u|%s|%s|%s|%s", quiet ? "notifyxq" : "notifyx", id, who, a, s[0] ? s : b, s[0] ? b : "");
 	else
 		shell_tell("%s %s|%s|%s|%s", quiet ? "notifyqh" : "notifyh", who, a, s[0] ? s : b, s[0] ? b : "");
+	if (bus) {
+		sd_bus_emit_signal(bus, "/org/freedesktop/Notifications", "org.ztos.Notifications1",
+			"Posted", "ussssb", id, who, a, s, b, (int)quiet);
+	}
 	return sd_bus_reply_method_return(m, "u", id);
 }
 
@@ -189,6 +193,10 @@ static int method_close(sd_bus_message *m, void *userdata, sd_bus_error *error)
 		return r;
 	shell_tell("notifyclose %u", id);
 	emit_closed(id, 3);	/* closed by a call to CloseNotification */
+	if (bus) {
+		sd_bus_emit_signal(bus, "/org/freedesktop/Notifications", "org.ztos.Notifications1",
+			"Dismissed", "u", id);
+	}
 	return sd_bus_reply_method_return(m, "");
 }
 
@@ -229,6 +237,8 @@ static const sd_bus_vtable notifications_vtable[] = {
 static const sd_bus_vtable ztos_vtable[] = {
 	SD_BUS_VTABLE_START(0),
 	SD_BUS_METHOD("Invoke", "u", "", method_invoke, SD_BUS_VTABLE_UNPRIVILEGED),
+	SD_BUS_SIGNAL("Posted", "ussssb", 0),
+	SD_BUS_SIGNAL("Dismissed", "u", 0),
 	SD_BUS_VTABLE_END
 };
 

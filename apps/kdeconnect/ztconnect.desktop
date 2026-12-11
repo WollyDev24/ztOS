@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=KDE Connect
+Comment=Connect your phone to your laptop
+Exec=ztconnect
+Terminal=false
+Type=Application
+Icon=ztconnect
+Categories=Utility;Network;
