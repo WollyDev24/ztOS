@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
+#include <limits.h>
 #include <math.h>
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
@@ -19,14 +20,42 @@
 
 #define BACKEND "/usr/local/libexec/ztyoutube-backend"
 #define LOGIN_HELPER "/usr/local/libexec/ztyoutube-login"
-#define MAX_VIDEOS 32
+
+static void resolve_helper(const char *name, const char *fallback, char *out, size_t size) {
+	char exe[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+	if (n > 0) {
+		exe[n] = 0;
+		char *slash = strrchr(exe, '/');
+		if (slash) {
+			*slash = 0;
+			snprintf(out, size, "%s/%s", exe, name);
+			if (access(out, X_OK) == 0) return;
+			snprintf(out, size, "%s/../libexec/%s", exe, name);
+			if (access(out, X_OK) == 0) return;
+		}
+	}
+	snprintf(out, size, "%s", fallback);
+}
+#define MAX_VIDEOS 64
+#define NUM_PIVOTS 5
 
 enum {
 	PAGE_HOME = 0,
 	PAGE_SUBS = 1,
 	PAGE_SEARCH = 2,
-	PAGE_ACCOUNT = 3,
-	PAGE_WATCH = 4,
+	PAGE_LIBRARY = 3,
+	PAGE_ACCOUNT = 4,
+	PAGE_WATCH = 5,
+};
+
+enum {
+	FEED_HOME = 0,
+	FEED_SUBS = 1,
+	FEED_SEARCH = 2,
+	FEED_LIBRARY = 3,
+	FEED_UPNEXT = 4,
+	NUM_FEEDS = 5,
 };
 
 enum {
@@ -43,6 +72,9 @@ enum {
 	ACT_SEEK_FWD,
 	ACT_SEEK_PCT,
 	ACT_FULLSCREEN,
+	ACT_DOWNLOAD,
+	ACT_DOWNLOAD_CANCEL,
+	ACT_DOWNLOAD_DELETE,
 };
 
 struct video_item {
@@ -52,6 +84,9 @@ struct video_item {
 	char duration[32];
 	char thumb_path[512];
 	cairo_surface_t *thumb;
+	bool downloaded;
+	char local_path[512];
+	char size_label[32];
 };
 
 struct feed_list {
@@ -67,18 +102,22 @@ enum job_kind {
 	JOB_FEED_HOME,
 	JOB_FEED_SUBS,
 	JOB_SEARCH,
+	JOB_FEED_LIBRARY,
 	JOB_CODE_START,
 	JOB_CODE_POLL,
 	JOB_PLAY,
 	JOB_WATCH_INFO,
 	JOB_AUTH_STATUS,
 	JOB_BROWSER_LOGIN,
+	JOB_DOWNLOAD_DELETE,
 };
 
-static struct feed_list feeds[4]; /* 0=home, 1=subs, 2=search, 3=up next */
+static struct feed_list feeds[NUM_FEEDS];
 static int cur_return_page = PAGE_HOME;
 static struct video_item active_video;
 static bool has_active_video;
+static bool auto_play_local;
+static char confirm_delete_vid[24];
 
 static char search_query[256];
 static bool search_focused;
@@ -135,6 +174,17 @@ static pid_t job_pid = -1;
 static int job_fd = -1;
 static char job_buf[65536];
 static size_t job_len;
+
+/* independent background download job */
+static bool dl_active;
+static pid_t dl_pid = -1;
+static int dl_fd = -1;
+static char dl_vid[24];
+static char dl_title[256];
+static int dl_pct;
+static char dl_status[160];
+static char dl_line_buf[2048];
+static size_t dl_line_len;
 
 static cairo_surface_t *pixbuf_to_cairo(GdkPixbuf *pb) {
 	if (!pb) return NULL;
@@ -218,6 +268,18 @@ static void parse_videos(struct feed_list *fl, char *buf) {
 		char *p4 = strchr(p3, '\t');
 		if (!p4) continue;
 		*p4++ = 0;
+		char *p5 = strchr(p4, '\t');
+		char *p6 = NULL;
+		char *p7 = NULL;
+		if (p5) {
+			*p5++ = 0;
+			p6 = strchr(p5, '\t');
+			if (p6) {
+				*p6++ = 0;
+				p7 = strchr(p6, '\t');
+				if (p7) *p7++ = 0;
+			}
+		}
 
 		struct video_item *v = &fl->items[fl->count++];
 		memset(v, 0, sizeof(*v));
@@ -226,22 +288,55 @@ static void parse_videos(struct feed_list *fl, char *buf) {
 		snprintf(v->channel, sizeof(v->channel), "%s", p2);
 		snprintf(v->duration, sizeof(v->duration), "%s", p3);
 		snprintf(v->thumb_path, sizeof(v->thumb_path), "%s", p4);
+		if (p5) v->downloaded = (p5[0] == '1');
+		if (p6) snprintf(v->local_path, sizeof(v->local_path), "%s", p6);
+		if (p7) snprintf(v->size_label, sizeof(v->size_label), "%s", p7);
 		v->thumb = load_thumb_file(v->thumb_path);
 	}
 	fl->loaded = true;
 	fl->loading = false;
-	if (fl->count == 0 && !fl->status[0]) {
+	if (fl->count == 0 && !fl->status[0] && fl != &feeds[FEED_LIBRARY]) {
 		snprintf(fl->status, sizeof(fl->status), "No videos found.");
 	}
 }
 
 static void on_job_fd(int fd, void *data);
 
+static void apply_item_dl(struct video_item *v, bool downloaded, const char *local_path, const char *thumb_path, const char *size_label) {
+	v->downloaded = downloaded;
+	if (downloaded) {
+		snprintf(v->local_path, sizeof(v->local_path), "%s", local_path ? local_path : "");
+		snprintf(v->size_label, sizeof(v->size_label), "%s", size_label ? size_label : "");
+		if (thumb_path && thumb_path[0]) {
+			snprintf(v->thumb_path, sizeof(v->thumb_path), "%s", thumb_path);
+			if (!v->thumb) v->thumb = load_thumb_file(v->thumb_path);
+		}
+	} else {
+		v->local_path[0] = 0;
+		v->size_label[0] = 0;
+	}
+}
+
+static void sync_download_state(const char *vid, bool downloaded, const char *local_path, const char *thumb_path, const char *size_label) {
+	if (!vid || !vid[0]) return;
+	if (has_active_video && strcmp(active_video.id, vid) == 0) {
+		apply_item_dl(&active_video, downloaded, local_path, thumb_path, size_label);
+	}
+	for (int f = 0; f < NUM_FEEDS; f++) {
+		for (int i = 0; i < feeds[f].count; i++) {
+			if (strcmp(feeds[f].items[i].id, vid) == 0) {
+				apply_item_dl(&feeds[f].items[i], downloaded, local_path, thumb_path, size_label);
+			}
+		}
+	}
+}
+
 static void spawn_job(enum job_kind kind, const char *arg1, const char *arg2) {
-	if (cur_job == JOB_FEED_HOME) feeds[0].loading = false;
-	else if (cur_job == JOB_FEED_SUBS) feeds[1].loading = false;
-	else if (cur_job == JOB_SEARCH) feeds[2].loading = false;
-	else if (cur_job == JOB_WATCH_INFO) feeds[3].loading = false;
+	if (cur_job == JOB_FEED_HOME) feeds[FEED_HOME].loading = false;
+	else if (cur_job == JOB_FEED_SUBS) feeds[FEED_SUBS].loading = false;
+	else if (cur_job == JOB_SEARCH) feeds[FEED_SEARCH].loading = false;
+	else if (cur_job == JOB_FEED_LIBRARY) feeds[FEED_LIBRARY].loading = false;
+	else if (cur_job == JOB_WATCH_INFO) feeds[FEED_UPNEXT].loading = false;
 	else if (cur_job == JOB_PLAY) play_loading = false;
 	cur_job = JOB_NONE;
 	if (job_fd >= 0) {
@@ -259,15 +354,19 @@ static void spawn_job(enum job_kind kind, const char *arg1, const char *arg2) {
 
 	pid_t pid = fork();
 	if (pid == 0) {
+		char helper[PATH_MAX];
 		close(pfd[0]);
 		dup2(pfd[1], STDOUT_FILENO);
 		close(pfd[1]);
 		if (kind == JOB_BROWSER_LOGIN) {
-			execl(LOGIN_HELPER, LOGIN_HELPER, (char *)NULL);
+			resolve_helper("ztyoutube-login", LOGIN_HELPER, helper, sizeof(helper));
+			execl(helper, helper, (char *)NULL);
 		} else if (arg2) {
-			execl(BACKEND, BACKEND, arg1, arg2, (char *)NULL);
+			resolve_helper("ztyoutube-backend", BACKEND, helper, sizeof(helper));
+			execl(helper, helper, arg1, arg2, (char *)NULL);
 		} else {
-			execl(BACKEND, BACKEND, arg1, (char *)NULL);
+			resolve_helper("ztyoutube-backend", BACKEND, helper, sizeof(helper));
+			execl(helper, helper, arg1, (char *)NULL);
 		}
 		_exit(127);
 	}
@@ -284,6 +383,185 @@ static void spawn_job(enum job_kind kind, const char *arg1, const char *arg2) {
 	zmc_watch_fd(job_fd, on_job_fd, NULL);
 	zmc_redraw();
 	fprintf(stderr, "ztyoutube: spawn kind=%d pid=%d fd=%d\n", (int)kind, (int)pid, job_fd);
+}
+
+static void poll_download(void);
+
+static void on_dl_fd(int fd, void *data) {
+	(void)fd;
+	(void)data;
+	poll_download();
+}
+
+static void cancel_download(void) {
+	if (dl_fd >= 0) {
+		zmc_watch_fd(dl_fd, NULL, NULL);
+		close(dl_fd);
+		dl_fd = -1;
+	}
+	if (dl_pid > 0) {
+		if (kill(-dl_pid, SIGTERM) != 0) kill(dl_pid, SIGTERM);
+		waitpid(dl_pid, NULL, 0);
+		dl_pid = -1;
+	}
+	if (has_active_video && strcmp(active_video.id, dl_vid) == 0) {
+		snprintf(watch_status, sizeof(watch_status), "Download cancelled");
+	}
+	dl_active = false;
+	dl_vid[0] = 0;
+	dl_title[0] = 0;
+	dl_pct = 0;
+	dl_status[0] = 0;
+	dl_line_len = 0;
+	zmc_redraw();
+}
+
+static void spawn_download(const struct video_item *v) {
+	if (!v || !v->id[0] || dl_active) return;
+	int pfd[2];
+	if (pipe2(pfd, O_CLOEXEC | O_NONBLOCK) != 0) return;
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		char helper[PATH_MAX];
+		resolve_helper("ztyoutube-backend", BACKEND, helper, sizeof(helper));
+		setpgid(0, 0);
+		close(pfd[0]);
+		dup2(pfd[1], STDOUT_FILENO);
+		close(pfd[1]);
+		execl(helper, helper, "download", v->id, v->title, v->channel, v->duration, (char *)NULL);
+		_exit(127);
+	}
+	close(pfd[1]);
+	if (pid < 0) {
+		close(pfd[0]);
+		return;
+	}
+	dl_active = true;
+	dl_pid = pid;
+	dl_fd = pfd[0];
+	snprintf(dl_vid, sizeof(dl_vid), "%s", v->id);
+	snprintf(dl_title, sizeof(dl_title), "%s", v->title);
+	dl_pct = 0;
+	snprintf(dl_status, sizeof(dl_status), "Starting download...");
+	dl_line_len = 0;
+	dl_line_buf[0] = 0;
+	zmc_watch_fd(dl_fd, on_dl_fd, NULL);
+	if (has_active_video && strcmp(active_video.id, v->id) == 0) {
+		snprintf(watch_status, sizeof(watch_status), "%s", dl_status);
+	}
+	zmc_redraw();
+}
+
+static void handle_dl_line(char *line) {
+	if (!line || !line[0]) return;
+	if (strncmp(line, "PROGRESS\t", 9) == 0) {
+		char *p = line + 9;
+		char *msg = strchr(p, '\t');
+		if (msg) {
+			*msg++ = 0;
+			int pct = atoi(p);
+			if (pct < 0) pct = 0;
+			if (pct > 100) pct = 100;
+			dl_pct = pct;
+			snprintf(dl_status, sizeof(dl_status), "%s", msg);
+			if (has_active_video && strcmp(active_video.id, dl_vid) == 0) {
+				snprintf(watch_status, sizeof(watch_status), "%s", dl_status);
+			}
+			if (!mpv_fullscreen) zmc_redraw();
+		}
+	} else if (strncmp(line, "OK\t", 3) == 0) {
+		char *vid = line + 3;
+		char *fpath = strchr(vid, '\t');
+		if (fpath) {
+			*fpath++ = 0;
+			char *thumb = strchr(fpath, '\t');
+			char *sz = NULL;
+			if (thumb) {
+				*thumb++ = 0;
+				sz = strchr(thumb, '\t');
+				if (sz) *sz++ = 0;
+			}
+			sync_download_state(vid, true, fpath, thumb ? thumb : "", sz ? sz : "");
+			feeds[FEED_LIBRARY].loaded = false;
+			if (has_active_video && strcmp(active_video.id, vid) == 0) {
+				snprintf(watch_status, sizeof(watch_status), "Saved to Library");
+			}
+			if (zmc.page == PAGE_LIBRARY && cur_job == JOB_NONE && !feeds[FEED_LIBRARY].loading) {
+				feeds[FEED_LIBRARY].loading = true;
+				spawn_job(JOB_FEED_LIBRARY, "downloads-list", NULL);
+			} else if (!mpv_fullscreen) {
+				zmc_redraw();
+			}
+		}
+	} else if (strncmp(line, "ERROR\t", 6) == 0) {
+		snprintf(dl_status, sizeof(dl_status), "%s", line + 6);
+		if (has_active_video && strcmp(active_video.id, dl_vid) == 0) {
+			snprintf(watch_status, sizeof(watch_status), "Download failed: %s", dl_status);
+		}
+		if (!mpv_fullscreen) zmc_redraw();
+	}
+}
+
+static void drain_dl_fd(void) {
+	if (dl_fd < 0) return;
+	for (;;) {
+		if (dl_line_len + 1 >= sizeof(dl_line_buf)) {
+			dl_line_buf[dl_line_len] = 0;
+			handle_dl_line(dl_line_buf);
+			dl_line_len = 0;
+		}
+		ssize_t n = read(dl_fd, dl_line_buf + dl_line_len, sizeof(dl_line_buf) - 1 - dl_line_len);
+		if (n > 0) {
+			dl_line_len += (size_t)n;
+			dl_line_buf[dl_line_len] = 0;
+			char *start = dl_line_buf;
+			char *nl;
+			while ((nl = strchr(start, '\n')) != NULL) {
+				*nl = 0;
+				handle_dl_line(start);
+				start = nl + 1;
+			}
+			size_t rem = strlen(start);
+			if (rem > 0 && start != dl_line_buf) memmove(dl_line_buf, start, rem);
+			dl_line_len = rem;
+			dl_line_buf[dl_line_len] = 0;
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			break;
+		} else {
+			zmc_watch_fd(dl_fd, NULL, NULL);
+			close(dl_fd);
+			dl_fd = -1;
+			break;
+		}
+	}
+}
+
+static void poll_download(void) {
+	drain_dl_fd();
+	if (dl_pid > 0) {
+		int st = 0;
+		pid_t r = waitpid(dl_pid, &st, WNOHANG);
+		if (r == dl_pid) {
+			dl_pid = -1;
+			drain_dl_fd();
+			if (dl_line_len > 0) {
+				dl_line_buf[dl_line_len] = 0;
+				handle_dl_line(dl_line_buf);
+				dl_line_len = 0;
+			}
+			if (dl_fd >= 0) {
+				zmc_watch_fd(dl_fd, NULL, NULL);
+				close(dl_fd);
+				dl_fd = -1;
+			}
+			dl_active = false;
+			dl_vid[0] = 0;
+			dl_title[0] = 0;
+			dl_pct = 0;
+			if (!mpv_fullscreen) zmc_redraw();
+		}
+	}
 }
 
 static void *mpv_get_proc(void *ctx, const char *name) {
@@ -453,17 +731,31 @@ static void finish_job(void) {
 			spawn_job(JOB_FEED_HOME, "feed", "home");
 		}
 	} else if (done_kind == JOB_FEED_HOME) {
-		feeds[0].status[0] = 0;
-		parse_videos(&feeds[0], job_buf);
+		feeds[FEED_HOME].status[0] = 0;
+		parse_videos(&feeds[FEED_HOME], job_buf);
 	} else if (done_kind == JOB_FEED_SUBS) {
-		feeds[1].status[0] = 0;
-		parse_videos(&feeds[1], job_buf);
+		feeds[FEED_SUBS].status[0] = 0;
+		parse_videos(&feeds[FEED_SUBS], job_buf);
 	} else if (done_kind == JOB_SEARCH) {
-		feeds[2].status[0] = 0;
-		parse_videos(&feeds[2], job_buf);
+		feeds[FEED_SEARCH].status[0] = 0;
+		parse_videos(&feeds[FEED_SEARCH], job_buf);
+	} else if (done_kind == JOB_FEED_LIBRARY) {
+		feeds[FEED_LIBRARY].status[0] = 0;
+		parse_videos(&feeds[FEED_LIBRARY], job_buf);
 	} else if (done_kind == JOB_WATCH_INFO) {
-		feeds[3].status[0] = 0;
-		parse_videos(&feeds[3], job_buf);
+		feeds[FEED_UPNEXT].status[0] = 0;
+		parse_videos(&feeds[FEED_UPNEXT], job_buf);
+	} else if (done_kind == JOB_DOWNLOAD_DELETE) {
+		if (strncmp(job_buf, "OK\t", 3) == 0) {
+			const char *vid = job_buf + 3;
+			sync_download_state(vid, false, "", "", "");
+			feeds[FEED_LIBRARY].loaded = false;
+			if (has_active_video && strcmp(active_video.id, vid) == 0) {
+				snprintf(watch_status, sizeof(watch_status), "Removed from Library");
+			}
+		} else if (strncmp(job_buf, "ERROR\t", 6) == 0) {
+			snprintf(watch_status, sizeof(watch_status), "%s", job_buf + 6);
+		}
 	} else if (done_kind == JOB_CODE_START) {
 		if (strncmp(job_buf, "CODE\t", 5) == 0) {
 			char *c = job_buf + 5;
@@ -539,14 +831,17 @@ static void finish_job(void) {
 		}
 	}
 	if (cur_job == JOB_NONE) {
-		if (zmc.page == PAGE_HOME && !feeds[0].loaded && !feeds[0].loading) {
-			feeds[0].loading = true;
+		if (zmc.page == PAGE_HOME && !feeds[FEED_HOME].loaded && !feeds[FEED_HOME].loading) {
+			feeds[FEED_HOME].loading = true;
 			spawn_job(JOB_FEED_HOME, "feed", "home");
-		} else if (zmc.page == PAGE_SUBS && !feeds[1].loaded && !feeds[1].loading) {
-			feeds[1].loading = true;
+		} else if (zmc.page == PAGE_SUBS && !feeds[FEED_SUBS].loaded && !feeds[FEED_SUBS].loading) {
+			feeds[FEED_SUBS].loading = true;
 			spawn_job(JOB_FEED_SUBS, "feed", "subs");
-		} else if (zmc.page == PAGE_WATCH && has_active_video && !feeds[3].loaded && !feeds[3].loading) {
-			feeds[3].loading = true;
+		} else if (zmc.page == PAGE_LIBRARY && !feeds[FEED_LIBRARY].loaded && !feeds[FEED_LIBRARY].loading) {
+			feeds[FEED_LIBRARY].loading = true;
+			spawn_job(JOB_FEED_LIBRARY, "downloads-list", NULL);
+		} else if (zmc.page == PAGE_WATCH && has_active_video && !feeds[FEED_UPNEXT].loaded && !feeds[FEED_UPNEXT].loading) {
+			feeds[FEED_UPNEXT].loading = true;
 			spawn_job(JOB_WATCH_INFO, "watch-info", active_video.id);
 		}
 	}
@@ -562,6 +857,7 @@ static void on_job_fd(int fd, void *data) {
 }
 
 static void tick(void) {
+	poll_download();
 	if (job_fd >= 0) {
 		for (;;) {
 			if (job_len + 1 >= sizeof(job_buf)) break;
@@ -658,6 +954,58 @@ static void tick(void) {
 	}
 }
 
+static void draw_downloaded_icon(cairo_t *cr, double cx, double cy, double r, bool with_ring) {
+	cairo_save(cr);
+	if (with_ring) {
+		cairo_set_source_rgba(cr, 0, 0, 0, 0.65);
+		cairo_arc(cr, cx, cy, r + 1.5, 0, 2 * M_PI);
+		cairo_fill(cr);
+	}
+	zmc_accent(cr);
+	cairo_arc(cr, cx, cy, r, 0, 2 * M_PI);
+	cairo_fill(cr);
+
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	double lw = r * 0.19;
+	if (lw < 1.5) lw = 1.5;
+	cairo_set_line_width(cr, lw);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+
+	/* downward arrow */
+	cairo_move_to(cr, cx, cy - r * 0.46);
+	cairo_line_to(cr, cx, cy + r * 0.16);
+	cairo_move_to(cr, cx - r * 0.34, cy - r * 0.14);
+	cairo_line_to(cr, cx, cy + r * 0.18);
+	cairo_line_to(cr, cx + r * 0.34, cy - r * 0.14);
+	/* tray line */
+	cairo_move_to(cr, cx - r * 0.38, cy + r * 0.42);
+	cairo_line_to(cr, cx + r * 0.38, cy + r * 0.42);
+	cairo_stroke(cr);
+	cairo_restore(cr);
+}
+
+static void draw_download_outline_icon(cairo_t *cr, double cx, double cy, double r) {
+	cairo_save(cr);
+	double lw = r * 0.20;
+	if (lw < 1.6) lw = 1.6;
+	cairo_set_line_width(cr, lw);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+
+	cairo_move_to(cr, cx, cy - r * 0.52);
+	cairo_line_to(cr, cx, cy + r * 0.16);
+	cairo_move_to(cr, cx - r * 0.36, cy - r * 0.14);
+	cairo_line_to(cr, cx, cy + r * 0.18);
+	cairo_line_to(cr, cx + r * 0.36, cy - r * 0.14);
+	cairo_move_to(cr, cx - r * 0.48, cy + r * 0.26);
+	cairo_line_to(cr, cx - r * 0.48, cy + r * 0.50);
+	cairo_line_to(cr, cx + r * 0.48, cy + r * 0.50);
+	cairo_line_to(cr, cx + r * 0.48, cy + r * 0.26);
+	cairo_stroke(cr);
+	cairo_restore(cr);
+}
+
 static double render_feed(cairo_t *cr, double y, int fidx) {
 	struct feed_list *fl = &feeds[fidx];
 	double pad = 16;
@@ -667,7 +1015,9 @@ static double render_feed(cairo_t *cr, double y, int fidx) {
 	}
 	if (fl->count == 0) {
 		const char *msg = fl->status[0] ? fl->status
-			: (fidx == 1 && strcmp(auth_kind, "none") == 0)
+			: (fidx == FEED_LIBRARY)
+			? "No downloaded videos yet. Open any video and tap download."
+			: (fidx == FEED_SUBS && strcmp(auth_kind, "none") == 0)
 			? "Sign in on the account tab to see your subscriptions."
 			: "No videos loaded.";
 		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x666666 : 0x999999);
@@ -697,13 +1047,24 @@ static double render_feed(cairo_t *cr, double y, int fidx) {
 			cairo_rectangle(cr, pad, y, tw, th);
 			cairo_fill(cr);
 		}
+		if (v->downloaded) {
+			draw_downloaded_icon(cr, pad + tw - 13, y + th - 13, 10.5, true);
+		}
 		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x111111 : 0xffffff);
-		zmc_text_line(cr, v->title, "Segoe UI", 16, tx, y + 4, avail);
+		zmc_text_line(cr, v->title, "Segoe UI", 16, tx, y + 2, avail);
 		char meta[192];
 		if (v->duration[0]) snprintf(meta, sizeof(meta), "%s  ·  %s", v->channel, v->duration);
 		else snprintf(meta, sizeof(meta), "%s", v->channel);
 		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x666666 : 0x999999);
-		zmc_text_line(cr, meta, "Segoe UI", 13, tx, y + 32, avail);
+		zmc_text_line(cr, meta, "Segoe UI", 13, tx, y + 27, avail);
+		if (v->downloaded) {
+			draw_downloaded_icon(cr, tx + 7, y + 55, 7.0, false);
+			char dlbl[64];
+			if (v->size_label[0]) snprintf(dlbl, sizeof(dlbl), "Downloaded · %s", v->size_label);
+			else snprintf(dlbl, sizeof(dlbl), "Downloaded");
+			zmc_accent(cr);
+			zmc_text_line(cr, dlbl, "Segoe UI Semibold", 12, tx + 19, y + 47, avail - 19);
+		}
 
 		zmc_add_hit(0, y - 4, zmc.width, th + 12, ACT_OPEN_VIDEO, (fidx << 8) | i);
 		y += th + 14;
@@ -719,7 +1080,14 @@ static void draw_player_hud(cairo_t *cr, double sx, double sy, double vw, double
 	cairo_fill(cr);
 
 	/* top-right quality / status pill */
-	const char *badge = play_loading ? "LOADING" : (mpv_active ? (mpv_paused ? "PAUSED · 720p" : "PLAYING · 720p") : "720p H.264");
+	const char *badge;
+	if (play_loading) {
+		badge = "LOADING";
+	} else if (v->downloaded) {
+		badge = mpv_active ? (mpv_paused ? "PAUSED · OFFLINE" : "PLAYING · OFFLINE") : "OFFLINE · 720p";
+	} else {
+		badge = mpv_active ? (mpv_paused ? "PAUSED · 720p" : "PLAYING · 720p") : "720p H.264";
+	}
 	cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
 	cairo_rectangle(cr, sx + vw - 116, sy + 10, 104, 22);
 	cairo_fill(cr);
@@ -828,22 +1196,65 @@ static double render(cairo_t *cr, int page) {
 	if (page == PAGE_HOME) {
 		zmc.pivot_after = "search";
 		double y = zmc_pivot_next(cr, "home", "subscriptions", ACT_NEXT_PIVOT, PAGE_SUBS);
-		return render_feed(cr, y, 0);
+		return render_feed(cr, y, FEED_HOME);
 	}
 	if (page == PAGE_SUBS) {
-		zmc.pivot_after = "account";
+		zmc.pivot_after = "library";
 		double y = zmc_pivot_next(cr, "subscriptions", "search", ACT_NEXT_PIVOT, PAGE_SEARCH);
-		return render_feed(cr, y, 1);
+		return render_feed(cr, y, FEED_SUBS);
 	}
 	if (page == PAGE_SEARCH) {
-		zmc.pivot_after = "home";
-		double y = zmc_pivot_next(cr, "search", "account", ACT_NEXT_PIVOT, PAGE_ACCOUNT);
+		zmc.pivot_after = "account";
+		double y = zmc_pivot_next(cr, "search", "library", ACT_NEXT_PIVOT, PAGE_LIBRARY);
 		y = zmc_textbox(cr, y, "search youtube", search_query, search_focused, ACT_SEARCH_FOCUS, 0);
 		y = zmc_button(cr, pad, y + 6, 150, "search", ACT_DO_SEARCH, 0) + 12;
-		if (feeds[2].loaded || feeds[2].loading) {
-			return render_feed(cr, y, 2);
+		if (feeds[FEED_SEARCH].loaded || feeds[FEED_SEARCH].loading) {
+			return render_feed(cr, y, FEED_SEARCH);
 		}
 		return y + 20;
+	}
+	if (page == PAGE_LIBRARY) {
+		zmc.pivot_after = "home";
+		double y = zmc_pivot_next(cr, "library", "account", ACT_NEXT_PIVOT, PAGE_ACCOUNT);
+		if (dl_active) {
+			double cw = zmc.width - 2 * pad;
+			double ch = 82;
+			zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xe5e5e5 : 0x1c1c1c);
+			cairo_rectangle(cr, pad, y, cw, ch);
+			cairo_fill(cr);
+			zmc_accent(cr);
+			cairo_rectangle(cr, pad, y, 4, ch);
+			cairo_fill(cr);
+			draw_download_outline_icon(cr, pad + 24, y + 24, 10.0);
+			zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x111111 : 0xffffff);
+			zmc_text_line(cr, dl_title[0] ? dl_title : dl_vid, "Segoe UI Semibold", 15, pad + 42, y + 10, cw - 130);
+			zmc_accent(cr);
+			zmc_text_line(cr, dl_status[0] ? dl_status : "Downloading...", "Segoe UI", 13, pad + 42, y + 32, cw - 130);
+			/* cancel pill */
+			double cbx = pad + cw - 78, cby = y + 14, cbw = 68, cbh = 30;
+			zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xd2d2d2 : 0x2c2c2c);
+			cairo_rectangle(cr, cbx, cby, cbw, cbh);
+			cairo_fill(cr);
+			zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x111111 : 0xffffff);
+			zmc_text(cr, "cancel", "Segoe UI Semibold", 12, cbx + 14, cby + 7, 0);
+			zmc_add_hit(cbx, cby, cbw, cbh, ACT_DOWNLOAD_CANCEL, 0);
+			/* progress bar */
+			double pbx = pad + 14, pby = y + ch - 12, pbw = cw - 28;
+			zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xcccccc : 0x333333);
+			cairo_rectangle(cr, pbx, pby, pbw, 4);
+			cairo_fill(cr);
+			zmc_accent(cr);
+			cairo_rectangle(cr, pbx, pby, pbw * (dl_pct / 100.0), 4);
+			cairo_fill(cr);
+			y += ch + 14;
+		}
+		if (feeds[FEED_LIBRARY].count > 0) {
+			char sum[64];
+			snprintf(sum, sizeof(sum), "%d downloaded · offline ready", feeds[FEED_LIBRARY].count);
+			zmc_accent(cr);
+			y += zmc_text(cr, sum, "Segoe UI Semibold", 13, pad, y, zmc.width - 2 * pad) + 10;
+		}
+		return render_feed(cr, y, FEED_LIBRARY);
 	}
 	if (page == PAGE_ACCOUNT) {
 		zmc.pivot_after = "subscriptions";
@@ -956,7 +1367,78 @@ static double render(cairo_t *cr, int page) {
 		zmc_text(cr, act_labels[b], "Segoe UI Semibold", 13, bx + 10, y + 10, 0);
 		zmc_add_hit(bx, y, bw, bh, act_ids[b], 0);
 	}
-	y += bh + 18;
+	y += bh + 10;
+
+	/* Download / Offline control row */
+	double dlw = zmc.width - 2 * pad;
+	double dlh = 40.0;
+	bool this_downloading = dl_active && strcmp(dl_vid, v->id) == 0;
+	if (this_downloading) {
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xe5e5e5 : 0x222222);
+		cairo_rectangle(cr, pad, y, dlw, dlh);
+		cairo_fill(cr);
+		double ar = ((zmc.accent >> 16) & 0xff) / 255.0;
+		double ag = ((zmc.accent >> 8) & 0xff) / 255.0;
+		double ab = (zmc.accent & 0xff) / 255.0;
+		cairo_set_source_rgba(cr, ar, ag, ab, 0.35);
+		cairo_rectangle(cr, pad, y, dlw * (dl_pct / 100.0), dlh);
+		cairo_fill(cr);
+		zmc_accent(cr);
+		cairo_rectangle(cr, pad, y, dlw, 3);
+		cairo_fill(cr);
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x111111 : 0xffffff);
+		draw_download_outline_icon(cr, pad + 20, y + 20, 9.0);
+		zmc_text_line(cr, dl_status[0] ? dl_status : "Downloading...", "Segoe UI Semibold", 13, pad + 38, y + 11, dlw - 118);
+		double cbx = pad + dlw - 72;
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xd0d0d0 : 0x333333);
+		cairo_rectangle(cr, cbx, y + 6, 64, dlh - 12);
+		cairo_fill(cr);
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x111111 : 0xffffff);
+		zmc_text(cr, "cancel", "Segoe UI Semibold", 12, cbx + 12, y + 12, 0);
+		zmc_add_hit(cbx, y, 72, dlh, ACT_DOWNLOAD_CANCEL, 0);
+	} else if (v->downloaded) {
+		double rw = 104.0;
+		double lw = dlw - rw - 8.0;
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xe5e5e5 : 0x222222);
+		cairo_rectangle(cr, pad, y, lw, dlh);
+		cairo_fill(cr);
+		zmc_accent(cr);
+		cairo_rectangle(cr, pad, y, lw, 3);
+		cairo_fill(cr);
+		draw_downloaded_icon(cr, pad + 20, y + 20, 9.5, false);
+		char dtxt[64];
+		if (v->size_label[0]) snprintf(dtxt, sizeof(dtxt), "downloaded · %s", v->size_label);
+		else snprintf(dtxt, sizeof(dtxt), "downloaded");
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x111111 : 0xffffff);
+		zmc_text_line(cr, dtxt, "Segoe UI Semibold", 13, pad + 38, y + 11, lw - 46);
+		zmc_add_hit(pad, y, lw, dlh, ACT_PLAY, 0);
+
+		double rx = pad + lw + 8.0;
+		bool armed = (strcmp(confirm_delete_vid, v->id) == 0);
+		if (armed) zmc_set_rgb(cr, 0xb82525);
+		else zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xe5e5e5 : 0x222222);
+		cairo_rectangle(cr, rx, y, rw, dlh);
+		cairo_fill(cr);
+		zmc_set_rgb(cr, (armed || zmc.theme != ZMC_THEME_LIGHT) ? 0xffffff : 0x111111);
+		zmc_text(cr, armed ? "confirm?" : "remove", "Segoe UI Semibold", 13, rx + 18, y + 11, 0);
+		zmc_add_hit(rx, y, rw, dlh, ACT_DOWNLOAD_DELETE, 0);
+	} else if (dl_active) {
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xe5e5e5 : 0x222222);
+		cairo_rectangle(cr, pad, y, dlw, dlh);
+		cairo_fill(cr);
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x666666 : 0x888888);
+		draw_download_outline_icon(cr, pad + 20, y + 20, 9.0);
+		zmc_text_line(cr, "download in progress...", "Segoe UI", 13, pad + 38, y + 11, dlw - 48);
+	} else {
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xe5e5e5 : 0x222222);
+		cairo_rectangle(cr, pad, y, dlw, dlh);
+		cairo_fill(cr);
+		zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0x111111 : 0xffffff);
+		draw_download_outline_icon(cr, pad + 20, y + 20, 9.0);
+		zmc_text(cr, "download for offline", "Segoe UI Semibold", 13, pad + 38, y + 11, 0);
+		zmc_add_hit(pad, y, dlw, dlh, ACT_DOWNLOAD, 0);
+	}
+	y += dlh + 18;
 
 	/* Divider + Up Next list */
 	zmc_set_rgb(cr, zmc.theme == ZMC_THEME_LIGHT ? 0xdddddd : 0x262626);
@@ -965,7 +1447,7 @@ static double render(cairo_t *cr, int page) {
 	y += 12;
 	zmc_accent(cr);
 	y += zmc_text(cr, "up next", "Segoe UI Semilight", 18, pad, y, 0) + 8;
-	return render_feed(cr, y, 3);
+	return render_feed(cr, y, FEED_UPNEXT);
 }
 
 static void activate(int action, int arg) {
@@ -973,16 +1455,16 @@ static void activate(int action, int arg) {
 	case ACT_NEXT_PIVOT: {
 		search_focused = false;
 		zmc_keyboard(false);
-		int next = (zmc.page + 1) % 4;
+		int next = (zmc.page + 1) % NUM_PIVOTS;
 		zmc_go(next, 1);
 		break;
 	}
 	case ACT_OPEN_VIDEO: {
-		int fidx = (arg >> 8) & 3;
+		int fidx = (arg >> 8) & 0xff;
 		int idx = arg & 0xff;
-		if (fidx >= 0 && fidx < 4 && idx >= 0 && idx < feeds[fidx].count) {
+		if (fidx >= 0 && fidx < NUM_FEEDS && idx >= 0 && idx < feeds[fidx].count) {
 			mpv_stop();
-			if (fidx < 3) cur_return_page = fidx;
+			if (fidx != FEED_UPNEXT) cur_return_page = fidx;
 			if (active_video.thumb) {
 				cairo_surface_destroy(active_video.thumb);
 				active_video.thumb = NULL;
@@ -990,12 +1472,14 @@ static void activate(int action, int arg) {
 			active_video = feeds[fidx].items[idx];
 			if (active_video.thumb) cairo_surface_reference(active_video.thumb);
 			has_active_video = true;
+			confirm_delete_vid[0] = 0;
+			auto_play_local = (fidx == FEED_LIBRARY && active_video.downloaded && active_video.local_path[0] != 0);
 			watch_status[0] = 0;
 			watch_views[0] = 0;
 			play_loading = false;
-			feeds[3].loaded = false;
-			feeds[3].loading = false;
-			clear_feed(&feeds[3]);
+			feeds[FEED_UPNEXT].loaded = false;
+			feeds[FEED_UPNEXT].loading = false;
+			clear_feed(&feeds[FEED_UPNEXT]);
 			zmc_go(PAGE_WATCH, 1);
 		}
 		break;
@@ -1042,9 +1526,14 @@ static void activate(int action, int arg) {
 			break;
 		}
 		if (!play_loading && has_active_video) {
-			play_loading = true;
-			snprintf(watch_status, sizeof(watch_status), "Resolving stream...");
-			spawn_job(JOB_PLAY, "play", active_video.id);
+			if (active_video.downloaded && active_video.local_path[0] && access(active_video.local_path, R_OK) == 0) {
+				snprintf(watch_status, sizeof(watch_status), "Playing from Library (offline)");
+				launch_mpv(active_video.local_path, "", active_video.title, "");
+			} else {
+				play_loading = true;
+				snprintf(watch_status, sizeof(watch_status), "Resolving stream...");
+				spawn_job(JOB_PLAY, "play", active_video.id);
+			}
 		}
 		break;
 	case ACT_SEEK_BACK:
@@ -1095,13 +1584,38 @@ static void activate(int action, int arg) {
 			activate(ACT_PLAY, 0);
 		}
 		break;
+	case ACT_DOWNLOAD:
+		if (has_active_video && !dl_active && !active_video.downloaded) {
+			confirm_delete_vid[0] = 0;
+			spawn_download(&active_video);
+		}
+		break;
+	case ACT_DOWNLOAD_CANCEL:
+		if (dl_active) cancel_download();
+		break;
+	case ACT_DOWNLOAD_DELETE:
+		if (has_active_video && active_video.downloaded) {
+			if (strcmp(confirm_delete_vid, active_video.id) != 0) {
+				snprintf(confirm_delete_vid, sizeof(confirm_delete_vid), "%s", active_video.id);
+				snprintf(watch_status, sizeof(watch_status), "Tap confirm to delete downloaded video");
+			} else {
+				confirm_delete_vid[0] = 0;
+				mpv_stop();
+				snprintf(watch_status, sizeof(watch_status), "Removing download...");
+				spawn_job(JOB_DOWNLOAD_DELETE, "download-delete", active_video.id);
+			}
+		}
+		break;
 	case ACT_REFRESH:
-		if (arg == 0) {
-			feeds[0].loading = true;
+		if (arg == FEED_HOME) {
+			feeds[FEED_HOME].loading = true;
 			spawn_job(JOB_FEED_HOME, "feed", "home");
-		} else if (arg == 1) {
-			feeds[1].loading = true;
+		} else if (arg == FEED_SUBS) {
+			feeds[FEED_SUBS].loading = true;
 			spawn_job(JOB_FEED_SUBS, "feed", "subs");
+		} else if (arg == FEED_LIBRARY) {
+			feeds[FEED_LIBRARY].loading = true;
+			spawn_job(JOB_FEED_LIBRARY, "downloads-list", NULL);
 		}
 		break;
 	}
@@ -1121,16 +1635,28 @@ static void text(const char *typed) {
 }
 
 static void arrived(int page) {
-	if (page <= PAGE_ACCOUNT) zmc_pivot_changed();
-	if (page == PAGE_HOME && !feeds[0].loaded && !feeds[0].loading && cur_job == JOB_NONE) {
-		feeds[0].loading = true;
+	if (page < NUM_PIVOTS) zmc_pivot_changed();
+	if (page == PAGE_HOME && !feeds[FEED_HOME].loaded && !feeds[FEED_HOME].loading && cur_job == JOB_NONE) {
+		feeds[FEED_HOME].loading = true;
 		spawn_job(JOB_FEED_HOME, "feed", "home");
-	} else if (page == PAGE_SUBS && !feeds[1].loaded && !feeds[1].loading && cur_job == JOB_NONE) {
-		feeds[1].loading = true;
+	} else if (page == PAGE_SUBS && !feeds[FEED_SUBS].loaded && !feeds[FEED_SUBS].loading && cur_job == JOB_NONE) {
+		feeds[FEED_SUBS].loading = true;
 		spawn_job(JOB_FEED_SUBS, "feed", "subs");
-	} else if (page == PAGE_WATCH && has_active_video && !feeds[3].loaded && !feeds[3].loading && cur_job == JOB_NONE) {
-		feeds[3].loading = true;
-		spawn_job(JOB_WATCH_INFO, "watch-info", active_video.id);
+	} else if (page == PAGE_LIBRARY && !feeds[FEED_LIBRARY].loaded && !feeds[FEED_LIBRARY].loading && cur_job == JOB_NONE) {
+		feeds[FEED_LIBRARY].loading = true;
+		spawn_job(JOB_FEED_LIBRARY, "downloads-list", NULL);
+	} else if (page == PAGE_WATCH && has_active_video) {
+		if (auto_play_local) {
+			auto_play_local = false;
+			if (active_video.local_path[0] && access(active_video.local_path, R_OK) == 0) {
+				snprintf(watch_status, sizeof(watch_status), "Playing from Library (offline)");
+				launch_mpv(active_video.local_path, "", active_video.title, "");
+			}
+		}
+		if (!feeds[FEED_UPNEXT].loaded && !feeds[FEED_UPNEXT].loading && cur_job == JOB_NONE) {
+			feeds[FEED_UPNEXT].loading = true;
+			spawn_job(JOB_WATCH_INFO, "watch-info", active_video.id);
+		}
 	}
 }
 
@@ -1477,7 +2003,12 @@ int main(void) {
 	if (time_sf) cairo_surface_destroy(time_sf);
 	if (mpv_wake_pipe[0] >= 0) close(mpv_wake_pipe[0]);
 	if (mpv_wake_pipe[1] >= 0) close(mpv_wake_pipe[1]);
-	for (int i = 0; i < 4; i++) clear_feed(&feeds[i]);
+	if (dl_fd >= 0) close(dl_fd);
+	if (dl_pid > 0) {
+		if (kill(-dl_pid, SIGTERM) != 0) kill(dl_pid, SIGTERM);
+		waitpid(dl_pid, NULL, 0);
+	}
+	for (int i = 0; i < NUM_FEEDS; i++) clear_feed(&feeds[i]);
 	if (active_video.thumb) cairo_surface_destroy(active_video.thumb);
 	return rc;
 }
