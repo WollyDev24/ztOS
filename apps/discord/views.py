@@ -174,7 +174,8 @@ class VirtualListPage(ztos.Page):
 
     def _do_repaint(self):
         self.canvas.update()
-        self._invalidate_pivot_snap()
+        if self.isVisible():
+            self._invalidate_pivot_snap()
 
     def _empty_text(self) -> str:
         return ""
@@ -565,7 +566,7 @@ class ServersPage(VirtualListPage):
 
 class MessagesPage(VirtualListPage):
     def __init__(self, app: ztos.App, state: DiscordState, theme: ThemeManager):
-        self._filter = QLineEdit()
+        self._filter = ztos._Field()
         self._filter.setPlaceholderText("filter conversations...")
         self._filter.setFixedHeight(36)
         super().__init__("messages", row_h=64, theme=theme, top_widget=self._filter)
@@ -632,6 +633,23 @@ class MessagesPage(VirtualListPage):
         unreads = self.state.unread_counts.get(cid, 0)
         presence = self.state.presences.get(peer_id, "offline") if peer_id else "online"
 
+        # Subtle Nameplate background strip on 1:1 DM rows (aspect-fill, right-aligned artwork)
+        if peer_id:
+            np_u = self.state.nameplate_url_for(peer)
+            if np_u:
+                np_img = self.state.media.request_image(np_u, int(w * 2), int(h * 2))
+                if np_img is not None and not np_img.isNull():
+                    np_rect = QRectF(x, y + 2, w, h - 4)
+                    iw, ih = float(np_img.width()), float(np_img.height())
+                    scale = max(np_rect.width() / max(1.0, iw), np_rect.height() / max(1.0, ih))
+                    sw, sh = np_rect.width() / scale, np_rect.height() / scale
+                    sx, sy = max(0.0, iw - sw), (ih - sh) / 2.0
+                    p.save()
+                    p.setOpacity(0.42)
+                    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                    p.drawImage(np_rect, np_img, QRectF(sx, sy, sw, sh))
+                    p.restore()
+
         av = QRectF(x + 4, y + 10, 44, 44)
         img = self.state.media.request_image(av_u, 88, 88) if av_u else None
         if img is not None and not img.isNull():
@@ -642,6 +660,16 @@ class MessagesPage(VirtualListPage):
             p.setPen(QColor("#ffffff") if dm.get("type") == 3 else fg)
             p.setFont(ztos._font(ztos.FONT_SEMIBOLD, 15))
             p.drawText(av, Qt.AlignCenter, _initials(display_name))
+
+        # Avatar Decoration overlay on DM avatar
+        if peer_id:
+            dec_u = self.state.avatar_decoration_url_for(peer, size=96)
+            if dec_u:
+                dec_img = self.state.media.request_image(dec_u, 108, 108)
+                if dec_img is not None and not dec_img.isNull():
+                    pad = 4.4
+                    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                    p.drawImage(av.adjusted(-pad, -pad, pad, pad), dec_img)
 
         if peer_id:
             pcol = QColor(PRESENCE_COLORS.get(presence, PRESENCE_COLORS["offline"]))
@@ -690,13 +718,13 @@ class MessagesPage(VirtualListPage):
 # ---- Tab 3: You (Profile & Presence) -----------------------------------------
 
 class _ProfileCard(QWidget):
-    """Flat Metro profile header with square avatar, presence strip, name, handle & bio."""
+    """Flat Metro profile header with banner, square avatar + decor, nameplate, name & handle."""
 
     def __init__(self, state: DiscordState, theme: ThemeManager, parent=None):
         super().__init__(parent)
         self.state = state
         self.theme = theme
-        self.setFixedHeight(112)
+        self.setFixedHeight(176)
         self.state.media.image_ready.connect(lambda *_: self.update())
         self.state.user_updated.connect(self.update)
         self.theme.changed.connect(self.update)
@@ -709,9 +737,48 @@ class _ProfileCard(QWidget):
         accent = self.theme.accent
         fg = QColor(self.theme.fg)
         fg_dim = QColor(self.theme.fg_dim)
+        bg = QColor(self.theme.bg)
 
-        # 76x76 sharp square avatar
-        av = QRectF(0, 8, 76, 76)
+        # Full-width Metro Banner (84px tall)
+        banner_rect = QRectF(0, 0, w, 84)
+        b_url = self.state.banner_url_for(user, size=480)
+        b_img = self.state.media.request_image(b_url, int(w * 2), 168) if b_url else None
+        if b_img is not None and not b_img.isNull():
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            iw, ih = float(b_img.width()), float(b_img.height())
+            scale = max(banner_rect.width() / max(1.0, iw), banner_rect.height() / max(1.0, ih))
+            sw, sh = banner_rect.width() / scale, banner_rect.height() / scale
+            sx, sy = (iw - sw) / 2.0, (ih - sh) / 2.0
+            p.drawImage(banner_rect, b_img, QRectF(sx, sy, sw, sh))
+        else:
+            bc = user.get("banner_color")
+            ac = user.get("accent_color")
+            if isinstance(bc, str) and QColor.isValidColorName(bc):
+                fill_c = QColor(bc)
+            elif isinstance(ac, int) and ac > 0:
+                fill_c = QColor((ac >> 16) & 0xFF, (ac >> 8) & 0xFF, ac & 0xFF)
+            else:
+                fill_c = accent
+            p.fillRect(banner_rect, fill_c)
+
+        # Nameplate strip behind display name & handle (aspect-fill, right-aligned, no squashing)
+        np_rect = QRectF(86, 90, max(40.0, w - 86), 74)
+        np_u = self.state.nameplate_url_for(user)
+        np_img = self.state.media.request_image(np_u, int(w * 2), 148) if np_u else None
+        if np_img is not None and not np_img.isNull():
+            iw, ih = float(np_img.width()), float(np_img.height())
+            scale = max(np_rect.width() / max(1.0, iw), np_rect.height() / max(1.0, ih))
+            sw, sh = np_rect.width() / scale, np_rect.height() / scale
+            sx, sy = max(0.0, iw - sw), (ih - sh) / 2.0
+            p.save()
+            p.setOpacity(0.55)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            p.drawImage(np_rect, np_img, QRectF(sx, sy, sw, sh))
+            p.restore()
+
+        # 76x76 sharp square avatar overlapping banner + decor
+        av = QRectF(4, 46, 76, 76)
+        p.fillRect(av.adjusted(-3, -3, 3, 3), bg)
         av_u = avatar_url(user, 128) if user.get("avatar") else ""
         img = self.state.media.request_image(av_u, 152, 152) if av_u else None
         if img is not None and not img.isNull():
@@ -726,23 +793,32 @@ class _ProfileCard(QWidget):
 
         # Presence strip along bottom of avatar
         pcol = QColor(PRESENCE_COLORS.get(self.state.user_status, PRESENCE_COLORS["online"]))
-        p.fillRect(QRectF(0, av.bottom() - 5, 76, 5), pcol)
+        p.fillRect(QRectF(av.x(), av.bottom() - 5, av.width(), 5), pcol)
+
+        # Avatar Decoration overlay
+        dec_u = self.state.avatar_decoration_url_for(user, size=128)
+        if dec_u:
+            dec_img = self.state.media.request_image(dec_u, 180, 180)
+            if dec_img is not None and not dec_img.isNull():
+                pad = 7.5
+                p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                p.drawImage(av.adjusted(-pad, -pad, pad, pad), dec_img)
 
         display = user.get("global_name") or user.get("username") or "Not signed in"
         handle = f"@{user.get('username', '')}" if user.get("username") else ""
 
         p.setPen(fg)
-        p.setFont(ztos._font(ztos.FONT_SEMILIGHT, 24))
-        p.drawText(QRectF(90, 6, w - 92, 32), Qt.AlignVCenter | Qt.AlignLeft, display)
+        p.setFont(ztos._font(ztos.FONT_SEMILIGHT, 22))
+        p.drawText(QRectF(92, 92, w - 96, 30), Qt.AlignVCenter | Qt.AlignLeft, display)
 
         p.setPen(accent)
         p.setFont(ztos._font(ztos.FONT_SEMIBOLD, 13))
-        p.drawText(QRectF(90, 38, w - 92, 18), Qt.AlignVCenter | Qt.AlignLeft, handle)
+        p.drawText(QRectF(92, 122, w - 96, 20), Qt.AlignVCenter | Qt.AlignLeft, handle)
 
         status_line = self.state.custom_status or self.state.user_status
         p.setPen(fg_dim)
-        p.setFont(ztos._font(ztos.FONT_REGULAR, 13))
-        p.drawText(QRectF(90, 58, w - 92, 22), Qt.AlignVCenter | Qt.AlignLeft, status_line)
+        p.setFont(ztos._font(ztos.FONT_REGULAR, 12))
+        p.drawText(QRectF(92, 142, w - 96, 20), Qt.AlignVCenter | Qt.AlignLeft, status_line)
 
         p.setPen(QPen(QColor(self.theme.divider), 1))
         p.drawLine(QPointF(0, h - 1), QPointF(w, h - 1))
@@ -811,6 +887,8 @@ class YouPage(ztos.Page):
         bio = self.state.user_bio or "No bio set."
         self._bio_lbl.setText(bio)
         self._bio_lbl.setStyleSheet(f"color: {self.theme.fg_dim};")
+        if not self._status_box.field.hasFocus() and self._status_box.text() != self.state.custom_status:
+            self._status_box.set_text(self.state.custom_status)
         for key, btn in self._presence_btns.items():
             active = (key == self.state.user_status)
             pcol = PRESENCE_COLORS.get(key, self.theme.accent_hex)

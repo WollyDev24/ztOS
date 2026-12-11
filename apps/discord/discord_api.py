@@ -61,6 +61,38 @@ def guild_icon_url(guild: dict, size: int = 64) -> str:
     return ""
 
 
+def guild_member_avatar_url(guild_id: str, user_id: str, member_avatar: Optional[str], size: int = 64) -> str:
+    if guild_id and user_id and member_avatar:
+        ext = "gif" if member_avatar.startswith("a_") else "webp"
+        return f"{CDN_BASE}/guilds/{guild_id}/users/{user_id}/avatars/{member_avatar}.{ext}?size={size}"
+    return ""
+
+
+def banner_url(user_id: str, banner_hash: Optional[str], size: int = 480) -> str:
+    if user_id and banner_hash:
+        return f"{CDN_BASE}/banners/{user_id}/{banner_hash}.webp?size={size}"
+    return ""
+
+
+def guild_member_banner_url(guild_id: str, user_id: str, member_banner: Optional[str], size: int = 480) -> str:
+    if guild_id and user_id and member_banner:
+        return f"{CDN_BASE}/guilds/{guild_id}/users/{user_id}/banners/{member_banner}.webp?size={size}"
+    return ""
+
+
+def avatar_decoration_url(asset: Optional[str], size: int = 96) -> str:
+    if asset:
+        return f"{CDN_BASE}/avatar-decoration-presets/{asset}.png?size={size}&passthrough=false"
+    return ""
+
+
+def nameplate_url(asset: Optional[str]) -> str:
+    if asset:
+        clean = asset if asset.endswith("/") else (asset + "/")
+        return f"{CDN_BASE}/assets/collectibles/{clean}static.png"
+    return ""
+
+
 class _RateLimiter:
     """Tracks Discord per-route buckets (X-RateLimit-*) and global 429 backoffs."""
 
@@ -134,7 +166,7 @@ class DiscordREST:
         self._token: str = ""
         self._limiter = _RateLimiter()
         self._ssl_ctx = ssl.create_default_context()
-        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="discord-rest")
+        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="discord-rest")
         self._bridge = _CallBridge(parent)
 
     def set_token(self, token: str):
@@ -271,6 +303,22 @@ class DiscordREST:
     def update_profile_bio(self, bio: str) -> dict:
         return self._request("PATCH", "/users/@me/profile",
                              "PATCH /users/@me/profile", payload={"bio": bio})
+
+    def get_user_profile(self, user_id: str, guild_id: Optional[str] = None) -> dict:
+        params: Dict[str, Any] = {"with_mutual_guilds": "true"}
+        if guild_id:
+            params["guild_id"] = guild_id
+        return self._request("GET", f"/users/{user_id}/profile",
+                             "GET /users/profile", params=params) or {}
+
+    def create_dm(self, recipient_id: str) -> dict:
+        return self._request("POST", "/users/@me/channels",
+                             "POST /users/@me/channels", payload={"recipient_id": recipient_id}) or {}
+
+    def vote_poll(self, channel_id: str, message_id: str, answer_ids: List[int]) -> None:
+        self._request("PUT", f"/channels/{channel_id}/polls/{message_id}/answers/@me",
+                      f"PUT /channels/{channel_id}/polls/answers",
+                      payload={"answer_ids": [int(a) for a in answer_ids]})
 
     def shutdown(self):
         self._pool.shutdown(wait=False, cancel_futures=True)

@@ -32,6 +32,25 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # Non-resumable / fatal close codes
 FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
 
+# Only dispatch events the client actually consumes (avoids waking UI thread on ignored events)
+HANDLED_EVENTS = {
+    "READY",
+    "READY_SUPPLEMENTAL",
+    "MESSAGE_CREATE",
+    "MESSAGE_UPDATE",
+    "MESSAGE_DELETE",
+    "MESSAGE_POLL_VOTE_ADD",
+    "MESSAGE_POLL_VOTE_REMOVE",
+    "PRESENCE_UPDATE",
+    "TYPING_START",
+    "GUILD_CREATE",
+    "GUILD_MEMBER_UPDATE",
+    "GUILD_ROLE_CREATE",
+    "GUILD_ROLE_UPDATE",
+    "GUILD_ROLE_DELETE",
+    "CHANNEL_CREATE",
+}
+
 
 class _RawWebSocket:
     """Minimal, fast RFC 6455 TLS WebSocket client using stdlib socket + ssl."""
@@ -404,7 +423,8 @@ class DiscordGateway(QObject):
                         self.subscribe_channel(self._subscribed_guild, self._subscribed_channel)
                 elif t == "RESUMED":
                     self.state_changed.emit("connected")
-                self.event_received.emit(t, d if isinstance(d, dict) else {})
+                if t in HANDLED_EVENTS:
+                    self.event_received.emit(t, d if isinstance(d, dict) else {})
 
             if not identified and time.monotonic() > next_hb:
                 return 4000

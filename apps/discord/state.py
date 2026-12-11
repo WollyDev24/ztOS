@@ -18,7 +18,15 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 import ztos
 from cache import MediaCache
-from discord_api import DiscordREST
+from discord_api import (
+    DiscordREST,
+    avatar_decoration_url,
+    avatar_url,
+    banner_url,
+    guild_member_avatar_url,
+    guild_member_banner_url,
+    nameplate_url,
+)
 from gateway import DiscordGateway
 
 DISCORD_EPOCH_MS = 1420070400000
@@ -207,13 +215,27 @@ def _malloc_trim():
 def _slim_user(u: dict) -> dict:
     if not isinstance(u, dict):
         return {}
-    return {
+    out = {
         "id": u.get("id", ""),
         "username": u.get("username", ""),
         "global_name": u.get("global_name"),
         "avatar": u.get("avatar"),
         "discriminator": u.get("discriminator"),
     }
+    if u.get("banner"):
+        out["banner"] = u["banner"]
+    if u.get("banner_color"):
+        out["banner_color"] = u["banner_color"]
+    if u.get("accent_color"):
+        out["accent_color"] = u["accent_color"]
+    dec = u.get("avatar_decoration_data")
+    if isinstance(dec, dict) and dec.get("asset"):
+        out["avatar_decoration_data"] = {"asset": dec["asset"]}
+    col = u.get("collectibles")
+    if isinstance(col, dict) and isinstance(col.get("nameplate"), dict) and col["nameplate"].get("asset"):
+        np = col["nameplate"]
+        out["collectibles"] = {"nameplate": {"asset": np["asset"], "palette": np.get("palette")}}
+    return out
 
 
 def _slim_channel(c: dict) -> dict:
@@ -227,6 +249,27 @@ def _slim_channel(c: dict) -> dict:
         "position": c.get("position", 0),
         "topic": (c.get("topic") or "")[:140],
     }
+
+
+def _slim_member(mb: Optional[dict]) -> Optional[dict]:
+    if not isinstance(mb, dict):
+        return None
+    out = {}
+    if mb.get("nick"):
+        out["nick"] = mb["nick"]
+    if mb.get("avatar"):
+        out["avatar"] = mb["avatar"]
+    if mb.get("banner"):
+        out["banner"] = mb["banner"]
+    dec = mb.get("avatar_decoration_data")
+    if isinstance(dec, dict) and dec.get("asset"):
+        out["avatar_decoration_data"] = {"asset": dec["asset"]}
+    roles = mb.get("roles")
+    if isinstance(roles, list) and roles:
+        out["roles"] = [str(r) for r in roles]
+    if mb.get("joined_at"):
+        out["joined_at"] = mb["joined_at"]
+    return out or None
 
 
 def _slim_message(m: dict) -> dict:
@@ -243,6 +286,9 @@ def _slim_message(m: dict) -> dict:
         "pinned": bool(m.get("pinned", False)),
         "mention_everyone": bool(m.get("mention_everyone", False)),
     }
+    mb = _slim_member(m.get("member"))
+    if mb is not None:
+        out["member"] = mb
     mentions = m.get("mentions")
     if mentions:
         out["mentions"] = [_slim_user(u) for u in mentions if isinstance(u, dict)]
@@ -285,6 +331,15 @@ def _slim_message(m: dict) -> dict:
             for e in embs if isinstance(e, dict)
             and (e.get("video") or e.get("image") or e.get("thumbnail"))
         ]
+    poll = m.get("poll")
+    if isinstance(poll, dict):
+        out["poll"] = {
+            "question": poll.get("question") or {},
+            "answers": poll.get("answers") or [],
+            "expiry": poll.get("expiry"),
+            "allow_multiselect": bool(poll.get("allow_multiselect", False)),
+            "results": poll.get("results") or {"is_finalized": False, "answer_counts": []},
+        }
     return out
 
 
@@ -378,7 +433,10 @@ class DiscordState(QObject):
         self.guild_order: List[str] = []                   # flattened custom guild ID order
         self.guilds: List[dict] = []
         self.guild_channels: Dict[str, List[dict]] = {}
+        self.guild_roles: Dict[str, Dict[str, list]] = {}  # guild_id -> role_id -> [name, color, pos]
+        self.guild_members: Dict[str, Dict[str, dict]] = {}  # guild_id -> user_id -> slim member
         self.dm_channels: List[dict] = []
+        self._dm_peer_ids: set[str] = set()
         self.messages: OrderedDict[str, List[dict]] = OrderedDict()  # channel_id -> oldest..newest (bounded LRU)
         self.presences: Dict[str, str] = {}                # user_id -> online|idle|dnd|offline
         self.unread_counts: Dict[str, int] = {}            # channel_id -> unread count
@@ -433,8 +491,11 @@ class DiscordState(QObject):
             self.guilds = snap["guilds"]
         if isinstance(snap.get("guild_channels"), dict):
             self.guild_channels = snap["guild_channels"]
+        if isinstance(snap.get("guild_roles"), dict):
+            self.guild_roles = snap["guild_roles"]
         if isinstance(snap.get("dm_channels"), list):
             self.dm_channels = snap["dm_channels"]
+            self._rebuild_dm_peer_ids()
         if isinstance(snap.get("last_message_preview"), dict):
             self.last_message_preview = snap["last_message_preview"]
         return bool(self.guilds or self.dm_channels)
@@ -450,6 +511,7 @@ class DiscordState(QObject):
             "guild_order": self.guild_order,
             "guilds": self.guilds,
             "guild_channels": self.guild_channels,
+            "guild_roles": self.guild_roles,
             "dm_channels": self.dm_channels,
             "last_message_preview": dict(list(self.last_message_preview.items())[-200:]),
         }
@@ -512,7 +574,10 @@ class DiscordState(QObject):
         self.current_user = {}
         self.guilds.clear()
         self.guild_channels.clear()
+        self.guild_roles.clear()
+        self.guild_members.clear()
         self.dm_channels.clear()
+        self._dm_peer_ids.clear()
         self.messages.clear()
         self.presences.clear()
         self.unread_counts.clear()
@@ -543,12 +608,23 @@ class DiscordState(QObject):
             self._handle_message_update(data)
         elif event == "MESSAGE_DELETE":
             self._handle_message_delete(data)
+        elif event in ("MESSAGE_POLL_VOTE_ADD", "MESSAGE_POLL_VOTE_REMOVE"):
+            self._handle_poll_vote_event(data, added=(event == "MESSAGE_POLL_VOTE_ADD"))
         elif event == "PRESENCE_UPDATE":
             self._handle_presence_update(data)
         elif event == "TYPING_START":
             self._handle_typing_start(data)
         elif event == "GUILD_CREATE":
             self._handle_guild_create(data)
+        elif event == "GUILD_MEMBER_UPDATE":
+            self._handle_guild_member_update(data)
+        elif event in ("GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE"):
+            self._handle_guild_role_upsert(data)
+        elif event == "GUILD_ROLE_DELETE":
+            gid = str(data.get("guild_id", ""))
+            rid = str(data.get("role_id", ""))
+            if gid in self.guild_roles:
+                self.guild_roles[gid].pop(rid, None)
         elif event == "CHANNEL_CREATE":
             if data.get("type") in (1, 3):
                 self._upsert_dm(data)
@@ -619,6 +695,54 @@ class DiscordState(QObject):
             self.presence_updated.emit("*", "sync")
             self.dms_updated.emit()
 
+    def _rebuild_dm_peer_ids(self):
+        peers = set()
+        for dm in self.dm_channels:
+            for r in dm.get("recipients") or []:
+                uid = r.get("id")
+                if uid:
+                    peers.add(str(uid))
+        self._dm_peer_ids = peers
+
+    def _ingest_roles(self, guild_id: str, raw_roles):
+        if not guild_id or not isinstance(raw_roles, list):
+            return
+        rmap = self.guild_roles.setdefault(guild_id, {})
+        for r in raw_roles:
+            if isinstance(r, dict) and r.get("id"):
+                rmap[str(r["id"])] = [
+                    str(r.get("name") or ""),
+                    int(r.get("color") or 0),
+                    int(r.get("position") or 0),
+                ]
+
+    def _store_member(self, guild_id: str, user_id: str, raw_member: Optional[dict]):
+        if not guild_id or not user_id or not isinstance(raw_member, dict):
+            return
+        sm = _slim_member(raw_member)
+        if sm is not None:
+            gmap = self.guild_members.setdefault(str(guild_id), {})
+            gmap[str(user_id)] = sm
+            if len(gmap) > 500:
+                # Keep memory bounded per guild
+                first_key = next(iter(gmap))
+                gmap.pop(first_key, None)
+
+    def _handle_guild_member_update(self, data: dict):
+        gid = str(data.get("guild_id", ""))
+        u = data.get("user") or {}
+        uid = str(u.get("id", ""))
+        if gid and uid:
+            self._store_member(gid, uid, data)
+            if u.get("username"):
+                self.users[uid] = _slim_user(u)
+
+    def _handle_guild_role_upsert(self, data: dict):
+        gid = str(data.get("guild_id", ""))
+        r = data.get("role")
+        if gid and isinstance(r, dict) and r.get("id"):
+            self._ingest_roles(gid, [r])
+
     def _handle_ready(self, data: dict):
         # Index deduplicated users array first (slimmed to 5 fields)
         for u in data.get("users") or []:
@@ -666,21 +790,30 @@ class DiscordState(QObject):
         if isinstance(merged_p, dict):
             self._ingest_presences(merged_p.get("friends"))
 
-        # Guilds & their channels (strictly slimmed to drop roles/emojis/stickers/overwrites)
+        # Guilds, slim channels, compact roles, and merged_members (own server profiles)
         guilds = data.get("guilds") or []
+        merged_members = data.get("merged_members") or []
         if guilds:
             self.guilds = []
-            for raw_g in guilds:
+            for gi, raw_g in enumerate(guilds):
                 if not isinstance(raw_g, dict) or raw_g.get("unavailable"):
                     continue
                 g = self._normalize_guild(raw_g)
+                gid = g["id"]
                 self.guilds.append(g)
                 raw_ch = raw_g.get("channels")
                 if raw_ch:
-                    self.guild_channels[g["id"]] = [
+                    self.guild_channels[gid] = [
                         _slim_channel(c) for c in raw_ch
                         if isinstance(c, dict) and c.get("type") in (0, 4, 5)
                     ]
+                self._ingest_roles(gid, raw_g.get("roles"))
+                if gi < len(merged_members) and isinstance(merged_members[gi], list):
+                    for mm in merged_members[gi]:
+                        if isinstance(mm, dict):
+                            uid = str(mm.get("user_id") or (mm.get("user") or {}).get("id") or "")
+                            if uid:
+                                self._store_member(gid, uid, mm)
             self._apply_guild_order()
             self.guilds_updated.emit()
         else:
@@ -691,6 +824,7 @@ class DiscordState(QObject):
         if dms:
             self.dm_channels = [self._normalize_dm(dm) for dm in dms if isinstance(dm, dict)]
             self._sort_dms()
+            self._rebuild_dm_peer_ids()
             self.dms_updated.emit()
         else:
             self.fetch_dms()
@@ -714,6 +848,7 @@ class DiscordState(QObject):
 
     def _handle_guild_create(self, data: dict):
         raw_ch = data.get("channels")
+        raw_roles = data.get("roles")
         g = self._normalize_guild(data)
         gid = g.get("id")
         if not gid:
@@ -732,6 +867,7 @@ class DiscordState(QObject):
                 if isinstance(c, dict) and c.get("type") in (0, 4, 5)
             ]
             self.channels_updated.emit(gid)
+        self._ingest_roles(gid, raw_roles)
         self.guilds_updated.emit()
 
     def _evict_old_channel_messages(self, keep: int = 3):
@@ -747,6 +883,10 @@ class DiscordState(QObject):
         if not cid:
             return
         slim = _slim_message(msg)
+        gid = msg.get("guild_id")
+        author = slim.get("author") or {}
+        if gid and author.get("id") and slim.get("member"):
+            self._store_member(str(gid), str(author["id"]), slim["member"])
         # Only retain message history for channels we have already opened/loaded
         if cid in self.messages or cid == self.active_channel_id:
             lst = self.messages.setdefault(cid, [])
@@ -820,13 +960,84 @@ class DiscordState(QObject):
         if len(self.messages[cid]) != before:
             self.messages_updated.emit(cid)
 
+    def _handle_poll_vote_event(self, data: dict, added: bool):
+        cid = str(data.get("channel_id") or "")
+        mid = str(data.get("message_id") or "")
+        aid = data.get("answer_id")
+        uid = str(data.get("user_id") or "")
+        if not cid or not mid or aid is None or cid not in self.messages:
+            return
+        is_me = uid == str(self.current_user.get("id") or "")
+        for m in self.messages[cid]:
+            if str(m.get("id")) == mid and isinstance(m.get("poll"), dict):
+                res = m["poll"].setdefault("results", {"is_finalized": False, "answer_counts": []})
+                counts = res.setdefault("answer_counts", [])
+                entry = next((c for c in counts if c.get("id") == aid), None)
+                if entry is None:
+                    entry = {"id": aid, "count": 0, "me_voted": False}
+                    counts.append(entry)
+                entry["count"] = max(0, int(entry.get("count", 0)) + (1 if added else -1))
+                if is_me:
+                    entry["me_voted"] = added
+                self.messages_updated.emit(cid)
+                break
+
+    def vote_poll(self, channel_id: str, message_id: str, answer_id: int):
+        """Toggle a vote on a poll answer (supports single-select & multiselect)."""
+        target_msg = None
+        for m in self.messages.get(channel_id, []):
+            if str(m.get("id")) == str(message_id) and isinstance(m.get("poll"), dict):
+                target_msg = m
+                break
+        if target_msg is None:
+            return
+        poll = target_msg["poll"]
+        res = poll.setdefault("results", {"is_finalized": False, "answer_counts": []})
+        if res.get("is_finalized"):
+            return
+        counts = res.setdefault("answer_counts", [])
+        allow_multi = bool(poll.get("allow_multiselect", False))
+
+        # Compute new selected answer_ids & optimistic local update
+        selected = [int(c["id"]) for c in counts if c.get("me_voted")]
+        aid = int(answer_id)
+        if aid in selected:
+            new_selected = [x for x in selected if x != aid]
+        elif allow_multi:
+            new_selected = selected + [aid]
+        else:
+            new_selected = [aid]
+
+        # Apply optimistic counts locally
+        old_set, new_set = set(selected), set(new_selected)
+        for ch_id in old_set - new_set:
+            entry = next((c for c in counts if int(c.get("id", -1)) == ch_id), None)
+            if entry:
+                entry["count"] = max(0, int(entry.get("count", 0)) - 1)
+                entry["me_voted"] = False
+        for ch_id in new_set - old_set:
+            entry = next((c for c in counts if int(c.get("id", -1)) == ch_id), None)
+            if entry is None:
+                entry = {"id": ch_id, "count": 0, "me_voted": False}
+                counts.append(entry)
+            entry["count"] = int(entry.get("count", 0)) + 1
+            entry["me_voted"] = True
+        self.messages_updated.emit(channel_id)
+
+        if not self.demo_mode and self.token:
+            def done(_res, err):
+                if err is not None:
+                    self.error_occurred.emit(f"Poll vote failed: {err}")
+            self.rest.call_async(lambda: self.rest.vote_poll(channel_id, message_id, new_selected), done)
+
     def _handle_presence_update(self, data: dict):
         user = data.get("user") or {}
-        uid = user.get("id")
+        uid = str(user.get("id") or "")
         status = data.get("status")
         if uid and status and self.presences.get(uid) != status:
             self.presences[uid] = status
-            self.presence_updated.emit(uid, status)
+            if uid in self._dm_peer_ids:
+                self.presence_updated.emit(uid, status)
 
     def _handle_typing_start(self, data: dict):
         cid = data.get("channel_id")
@@ -853,6 +1064,7 @@ class DiscordState(QObject):
         dm = self._normalize_dm(dm)
         self.dm_channels = [c for c in self.dm_channels if c.get("id") != dm.get("id")] + [dm]
         self._sort_dms()
+        self._rebuild_dm_peer_ids()
 
     def _sort_dms(self):
         self.dm_channels.sort(
@@ -1031,7 +1243,126 @@ class DiscordState(QObject):
             )
         self.user_updated.emit()
 
-    # ---- Helpers ----
+    # ---- Helpers (server profiles, roles, nicknames, user profile fetch) ----
+
+    def get_member(self, guild_id: Optional[str], user_id: Optional[str],
+                   inline_member: Optional[dict] = None) -> Optional[dict]:
+        cached = self.guild_members.get(str(guild_id), {}).get(str(user_id)) if (guild_id and user_id) else None
+        if inline_member and cached:
+            merged = dict(cached)
+            merged.update(inline_member)
+            return merged
+        return inline_member or cached
+
+    def display_name_for(self, user: dict, guild_id: Optional[str] = None,
+                         member: Optional[dict] = None) -> str:
+        uid = str(user.get("id") or "")
+        mb = self.get_member(guild_id, uid, member)
+        if mb and mb.get("nick"):
+            return str(mb["nick"])
+        return user.get("global_name") or user.get("username") or "unknown"
+
+    def avatar_url_for(self, user: dict, guild_id: Optional[str] = None,
+                       member: Optional[dict] = None, size: int = 64) -> str:
+        uid = str(user.get("id") or "")
+        mb = self.get_member(guild_id, uid, member)
+        if guild_id and mb and mb.get("avatar"):
+            return guild_member_avatar_url(str(guild_id), uid, mb["avatar"], size)
+        return avatar_url(user, size) if user.get("avatar") else ""
+
+    def avatar_decoration_url_for(self, user: dict, guild_id: Optional[str] = None,
+                                  member: Optional[dict] = None, size: int = 96) -> str:
+        uid = str(user.get("id") or "")
+        mb = self.get_member(guild_id, uid, member)
+        dec = (mb or {}).get("avatar_decoration_data") or user.get("avatar_decoration_data")
+        if isinstance(dec, dict) and dec.get("asset"):
+            return avatar_decoration_url(dec["asset"], size)
+        return ""
+
+    def banner_url_for(self, user: dict, guild_id: Optional[str] = None,
+                       member: Optional[dict] = None,
+                       guild_member_profile: Optional[dict] = None, size: int = 480) -> str:
+        uid = str(user.get("id") or "")
+        mb = self.get_member(guild_id, uid, member)
+        m_banner = (guild_member_profile or {}).get("banner") or (mb or {}).get("banner")
+        if guild_id and m_banner:
+            return guild_member_banner_url(str(guild_id), uid, m_banner, size)
+        if user.get("banner"):
+            return banner_url(uid, user["banner"], size)
+        return ""
+
+    def nameplate_url_for(self, user: dict) -> str:
+        col = user.get("collectibles")
+        if isinstance(col, dict):
+            np = col.get("nameplate")
+            if isinstance(np, dict) and np.get("asset"):
+                return nameplate_url(np["asset"])
+        return ""
+
+    def role_color_for(self, guild_id: Optional[str], member: Optional[dict]) -> Optional[int]:
+        if not guild_id or not member:
+            return None
+        roles_map = self.guild_roles.get(str(guild_id))
+        if not roles_map:
+            return None
+        best_pos = -1
+        best_col = 0
+        for rid in member.get("roles") or []:
+            info = roles_map.get(str(rid))
+            if info and info[1] > 0 and info[2] >= best_pos:
+                best_pos = info[2]
+                best_col = info[1]
+        return best_col if best_col > 0 else None
+
+    def role_name(self, guild_id: Optional[str], role_id: str) -> str:
+        if guild_id:
+            info = self.guild_roles.get(str(guild_id), {}).get(str(role_id))
+            if info and info[0]:
+                return info[0]
+        return "role"
+
+    def channel_name(self, guild_id: Optional[str], channel_id: str) -> str:
+        if guild_id:
+            for c in self.guild_channels.get(str(guild_id), []):
+                if str(c.get("id")) == str(channel_id) and c.get("name"):
+                    return str(c["name"])
+        return "channel"
+
+    def fetch_user_profile(self, user_id: str, guild_id: Optional[str], callback):
+        if self.demo_mode or not self.token:
+            callback({"user": self.users.get(user_id, {"id": user_id})}, None)
+            return
+
+        def done(res, err):
+            if err is None and isinstance(res, dict):
+                gm = res.get("guild_member")
+                if guild_id and isinstance(gm, dict):
+                    self._store_member(str(guild_id), str(user_id), gm)
+            callback(res, err)
+
+        self.rest.call_async(lambda: self.rest.get_user_profile(user_id, guild_id), done)
+
+    def open_or_create_dm(self, recipient_id: str, callback):
+        # Check if a 1:1 DM with this user already exists
+        for dm in self.dm_channels:
+            if dm.get("type") == 1:
+                recs = dm.get("recipients") or []
+                if len(recs) == 1 and str(recs[0].get("id")) == str(recipient_id):
+                    callback(dm, None)
+                    return
+        if self.demo_mode or not self.token:
+            callback(None, RuntimeError("Not connected"))
+            return
+
+        def done(res, err):
+            if err is None and isinstance(res, dict) and res.get("id"):
+                self._upsert_dm(res)
+                self.dms_updated.emit()
+                callback(self._normalize_dm(res), None)
+            else:
+                callback(None, err)
+
+        self.rest.call_async(lambda: self.rest.create_dm(recipient_id), done)
 
     def guild_unread_info(self, guild_id: str) -> tuple[int, int]:
         """Return (unread_total, mention_total) for a guild."""

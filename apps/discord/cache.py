@@ -93,7 +93,7 @@ class MediaCache(QObject):
     file_ready = Signal(str, str)
     fetch_failed = Signal(str, str)
 
-    def __init__(self, max_workers: int = 4, parent: Optional[QObject] = None):
+    def __init__(self, max_workers: int = 2, parent: Optional[QObject] = None):
         super().__init__(parent)
         self.root = cache_root()
         self.mem = LRUMemoryCache()
