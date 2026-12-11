@@ -9038,9 +9038,12 @@ static int net_tick(void *data) {
 	return 0;
 }
 
-/* Once a minute, on the minute: the only thing that wakes an idle shell. */
+/* Once a minute, on the minute, while the screen is on. */
 static int clock_tick(void *data) {
 	struct zt_server *server = data;
+	if (!server->screen_on) {
+		return 0;	/* started again when the screen comes on */
+	}
     tzset(); /* localtime_r does not refresh a changed /etc/localtime itself */
 	if (server->width > 0) {
 		modem_read(server);
@@ -15523,6 +15526,10 @@ static void screen_set(struct zt_server *server, bool on) {
 		}
 		server->idle_armed_ms = 0;
 		wl_event_source_timer_update(server->net_timer, 1000);
+		if (server->clock_timer) {
+			time_t now = time(NULL);
+			wl_event_source_timer_update(server->clock_timer, (60 - now % 60) * 1000 + 50);
+		}
 		draw_status(server);	/* the clock moved on while it slept */
 		shade_set_open(server, false);
 		lock(server);
@@ -17029,6 +17036,11 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
             wl_event_source_timer_update(server->long_press_timer, LONG_PRESS_MS);
             return;
         }
+		double kx = x - area_x(server);
+		if (kx < 6.0 || kx > area_w(server) - 6.0) {
+			p->role = ROLE_NONE;
+			return;
+		}
 		p->role = ROLE_KEY;
 		p->index = key_at(server, x, y);
 		server->osk_pressed = p->index;
@@ -17592,7 +17604,8 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 	if (!p) {
 		return;
 	}
-	if (!cancelled && p->role != ROLE_KEY && !p->moved && (time - p->tap_ms) < 25) {
+	uint32_t min_tap = p->role == ROLE_KEY ? 16 : 25;
+	if (!cancelled && !p->moved && (time - p->tap_ms) < min_tap) {
 		cancelled = true;
 	}
 	switch (p->role) {

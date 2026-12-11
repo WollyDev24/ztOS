@@ -402,13 +402,14 @@ static void mpv_stop(void) {
 	hud_dirty = true;
 }
 
-static void launch_mpv(const char *vurl, const char *aurl, const char *title) {
+static void launch_mpv(const char *vurl, const char *aurl, const char *title, const char *ua) {
 	if (!mpv_ensure_init()) {
 		snprintf(watch_status, sizeof(watch_status), "Failed to init libmpv");
 		return;
 	}
 	int pause_flag = 0;
 	mpv_set_property(mpv_ctx, "pause", MPV_FORMAT_FLAG, &pause_flag);
+	if (ua && ua[0]) mpv_set_property_string(mpv_ctx, "user-agent", ua);
 	if (title && title[0]) mpv_set_property_string(mpv_ctx, "force-media-title", title);
 	if (aurl && aurl[0]) {
 		mpv_node item = { .format = MPV_FORMAT_STRING, .u.string = (char *)aurl };
@@ -519,9 +520,14 @@ static void finish_job(void) {
 			if (aurl) {
 				*aurl++ = 0;
 				char *title = strchr(aurl, '\t');
-				if (title) *title++ = 0;
+				char *ua = NULL;
+				if (title) {
+					*title++ = 0;
+					ua = strchr(title, '\t');
+					if (ua) *ua++ = 0;
+				}
 				snprintf(watch_status, sizeof(watch_status), "Buffering video...");
-				launch_mpv(vurl, aurl, title ? title : "");
+				launch_mpv(vurl, aurl, title ? title : "", ua ? ua : "");
 				zmc_redraw();
 			}
 		} else if (strncmp(job_buf, "ERROR\t", 6) == 0) {
@@ -605,12 +611,18 @@ static void tick(void) {
 			mpv_event *ev = mpv_wait_event(mpv_ctx, 0);
 			if (ev->event_id == MPV_EVENT_NONE) break;
 			if (ev->event_id == MPV_EVENT_END_FILE) {
+				mpv_event_end_file *ef = (mpv_event_end_file *)ev->data;
 				if (mpv_fullscreen) set_shell_orient(false);
 				mpv_active = false;
 				mpv_fullscreen = false;
 				hud_visible = true;
 				hud_dirty = true;
-				snprintf(watch_status, sizeof(watch_status), "Playback ended");
+				if (ef && ef->reason == MPV_END_FILE_REASON_ERROR) {
+					snprintf(watch_status, sizeof(watch_status), "Playback error: %s",
+						mpv_error_string(ef->error));
+				} else {
+					snprintf(watch_status, sizeof(watch_status), "Playback ended");
+				}
 				zmc_redraw();
 			}
 		}

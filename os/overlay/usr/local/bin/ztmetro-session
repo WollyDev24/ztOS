@@ -29,4 +29,11 @@ if [ ! -e /run/ztoscsf-sensord.ctl ] && command -v zrn-iio-orient >/dev/null 2>&
 	setsid zrn-iio-orient </dev/null >/dev/null 2>&1 &
 fi
 
+# Keep TWRP's Metro theme in sync with the user's accent colour.
+if command -v ztos-twrp-theme-sync >/dev/null 2>&1; then
+	if [ ! -f /recovery/theme/ui.zip ] || [ ! -f /media/0/TWRP/theme/ui.zip ] || [ "$HOME/.config/ztmetro/config" -nt /recovery/theme/ui.zip ]; then
+		ztos-twrp-theme-sync >/dev/null 2>&1 &
+	fi
+fi
+
 exec /usr/local/bin/ztmetro > "$log" 2>&1

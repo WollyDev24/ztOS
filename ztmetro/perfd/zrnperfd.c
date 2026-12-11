@@ -1244,6 +1244,7 @@ static void shell_cores(void) {
 static void apply(void) {
 	bool low = !screen_on && deepsleep;
 	bool idle0 = boost == IDLE0;	/* the resting state, screen on or off */
+	bool screen_idle = low && idle0;
 	char path[160];
 	long table[32];
 	/* the cores up now or after this change, whichever is more: the
@@ -1277,6 +1278,8 @@ static void apply(void) {
 		long max;
 		if (top_speed) {
 			max = table[n - 1];
+		} else if (screen_idle) {
+			max = table[0];
 		} else if (idle0) {
 			max = big ? table[0] : nearest(table, n, IDLE_KHZ_TARGET);
 		} else if (!big) {
@@ -1309,6 +1312,10 @@ static void apply(void) {
 		}
 		snprintf(path, sizeof(path), CPUFREQ "/policy%d/scaling_governor", clusters[c]);
 		put(path, top_speed && !idle0 ? "performance" : "schedutil");
+		if (screen_idle) {
+			snprintf(path, sizeof(path), CPUFREQ "/policy%d/scaling_min_freq", clusters[c]);
+			put_long(path, table[0]);
+		}
 		snprintf(path, sizeof(path), CPUFREQ "/policy%d/scaling_max_freq", clusters[c]);
 		put_long(path, max);
 	}
@@ -1330,7 +1337,7 @@ static void apply(void) {
 		long rest = table[0];
 		for (int i = 0; i < n && rest < (top * 3) / 5; i++)
 			rest = table[i];
-		long max = idle0 ? rest : profile == POWERSAVE ? capped(table, n, 0.8) : top;
+		long max = screen_idle ? table[0] : idle0 ? rest : profile == POWERSAVE ? capped(table, n, 0.8) : top;
 		if (power_level >= 4 && max > capped(table, n, 0.6))
 			max = capped(table, n, 0.6);
 		/* and awake while they change: a new limit makes devfreq read the
@@ -1343,7 +1350,7 @@ static void apply(void) {
 		 * the next frames took two vblanks each (Start's tiles coming back
 		 * from an app). The GPU still idles between frames at any clock */
 		long floor = screen_on ? (rest < max ? rest : max) : table[0];
-		if (profile == PERFORMANCE && !idle0) {
+		if (profile == PERFORMANCE && screen_on && !idle0) {
 			floor = top;
 		}
 		gpu_floor = floor;
@@ -1602,6 +1609,10 @@ static int command(char *line, bool persist) {
 				wifi_radio(true);
 			}
 		} else {
+			if (touch_until) {
+				touch_release();
+			}
+			boost = tickle_audio_playing() ? NOMINAL : IDLE0;
 			wifi_sleep_at = plugged ? 0 : boost_ms();
 		}
 		/* the modem daemon asks for the signal less often, */

@@ -108,6 +108,9 @@ text = text.replace('"samsung,dream2lte"', '"samsung,dreamlte"')
 text = text.replace('charge-full-design-microamp-hours = <3500000>;',
                     'charge-full-design-microamp-hours = <3000000>;')
 text = text.replace('model = "dream2lte";', 'model = "dreamlte";')
+assert '&hsi2c_23 {\n\tstatus = "okay";\n' in text, 'hsi2c_23 block not found in exynos8895-dream2lte.dts'
+text = text.replace('&hsi2c_23 {\n\tstatus = "okay";\n',
+                    '&hsi2c_23 {\n\tclock-frequency = <400000>;\n\tstatus = "okay";\n', 1)
 s6sy = """\ttouchscreen@48 {
 \t\tcompatible = "samsung,s6sy761";
 \t\treg = <0x48>;
@@ -123,6 +126,18 @@ s6sy = """\ttouchscreen@48 {
 \t};"""
 text, n = re.subn(r'\ttouchscreen@49 \{.*?\n\t\};', s6sy, text, count=1, flags=re.S)
 assert n == 1, 'touchscreen@49 block not found in exynos8895-dream2lte.dts'
+old_avdd = """\t\t\ttsp_avdd: LDO35 {
+\t\t\t\tregulator-name = "tsp_avdd";
+\t\t\t\tregulator-min-microvolt = <3300000>;
+\t\t\t\tregulator-max-microvolt = <3300000>;
+\t\t\t};"""
+new_avdd = """\t\t\ttsp_avdd: LDO35 {
+\t\t\t\tregulator-name = "tsp_avdd";
+\t\t\t\tregulator-min-microvolt = <3000000>;
+\t\t\t\tregulator-max-microvolt = <3000000>;
+\t\t\t};"""
+assert old_avdd in text, 'tsp_avdd LDO35 block not found in exynos8895-dream2lte.dts'
+text = text.replace(old_avdd, new_avdd, 1)
 comp_regs = """\t\tregulators {
 \t\t\ts2mpb02_buck1: buck1 {
 \t\t\t\tregulator-name = "s2mpb02_buck1";

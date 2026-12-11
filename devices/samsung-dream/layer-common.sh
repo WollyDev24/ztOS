@@ -41,16 +41,17 @@ chown -R 0:0 "$R/usr/lib/modules"
 
 # ztOSCOR-U: the MAX77865 PMIC driver (vibration motor and notification LED),
 # no hotplug module (the kernel powers idle cores down), no sensor hub driver,
-# sound from the ABOX card through PipeWire.
-install -d "$R/etc/ztoscoru"
+# sound from the ABOX card through PipeWire, and s2idle SoC sleep.
+install -d "$R/etc/ztoscoru" "$R/var/lib/zrn-sleep"
+: > "$R/var/lib/zrn-sleep/enabled"
 cat > "$R/etc/ztoscoru/components" <<COMP
 # ztOSCOR-U on the $DREAM_NAME ($DREAM_DEVICE). kind|id|argument|title
 module|max77865_pmic|max77865-pmic|Vibration motor and notification light
-unit|ztoscorenetworking.service||ztOSCoreNetworking: calls, messages, data
+unit|zrn-sleepd.service||SoC sleep
 unit|zrnperfd.service||Performance
 session|ztapps||App list
 COMP
 
 # zboot-firstboot and zboot-usb-gadget are every phone's (rootfs/overlay):
 # grow the root to USERDATA, make the user; NCM + serial on 172.16.42.1.
-DEVICE_UNITS="zboot-firstboot zboot-usb-gadget ztos-d2l-firmware ztos-d2l-btaddr ztos-d2l-audio bluetooth"
+DEVICE_UNITS="zboot-firstboot zboot-usb-gadget ztos-d2l-firmware ztos-d2l-btaddr ztos-d2l-audio bluetooth zrn-sleepd"

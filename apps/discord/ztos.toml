@@ -1,0 +1,16 @@
+[app]
+id = "com.zerone.discord"
+name = "Discord"
+caps = "DISCORD"
+version = "1.0.0"
+entry = "main.py"
+icon = "icon.svg"
+description = "Native Metro Discord client for ztOS"
+performance = "normal"
+
+[build]
+include = ["**/*.py", "**/*.svg", "**/*.png", "**/*.json"]
+exclude = ["tests/**"]
+
+[device]
+host = "ztos@172.16.42.1"

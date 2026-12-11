@@ -1,0 +1,738 @@
+#!/usr/bin/python3
+"""zrn-sleepd: s2idle SoC sleep manager for ztOS (Galaxy S8/S8+ and mainline).
+
+Waits event-driven via inotify + netlink uevents with zero periodic polling,
+then suspends the SoC into s2idle (/sys/power/state = freeze) once the screen
+has been off for SETTLE_S and no charger, audio, call, background app, or
+inhibitor holds it awake.
+"""
+import ctypes
+import ctypes.util
+import errno
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+for _pydir in ('/usr/lib/ztos/python',):
+    if _pydir not in sys.path and os.path.isdir(_pydir):
+        sys.path.insert(0, _pydir)
+import ztos_user  # noqa: E402
+
+STATE_DIR = Path('/var/lib/zrn-sleep')
+ENABLED = STATE_DIR / 'enabled'
+WAKE_WAYDROID = STATE_DIR / 'wake_waydroid'
+LOG_FILE = STATE_DIR / 'log'
+
+RUN_DIR = Path('/run/zrn-sleepd')
+STATUS_FILE = RUN_DIR / 'status'
+INHIBIT_DIR = RUN_DIR / 'inhibit'
+
+PERFD_STATUS = Path('/run/zrnperfd.status')
+MODEM_STATUS = Path('/run/ztoscorenetworking/status')
+SYS_POWER_STATE = Path('/sys/power/state')
+RTC_WAKEALARM = Path('/sys/class/rtc/rtc0/wakealarm')
+BRCM_PCI_DIR = Path('/sys/bus/pci/drivers/brcmfmac')
+
+SETTLE_S = 30
+DOZE_S = 300
+DOZE_WINDOW_S = 15
+LOG_MAX_BYTES = 256 * 1024
+
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_Q_OVERFLOW = 0x00004000
+IN_NONBLOCK = 0x00000800
+IN_CLOEXEC = 0x00080000
+DIR_MASK = (IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO |
+            IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF)
+
+_LIBC = None
+
+
+def _libc():
+    global _LIBC
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(ctypes.util.find_library('c') or 'libc.so.6', use_errno=True)
+        _LIBC.inotify_init1.argtypes = [ctypes.c_int]
+        _LIBC.inotify_init1.restype = ctypes.c_int
+        _LIBC.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        _LIBC.inotify_add_watch.restype = ctypes.c_int
+        _LIBC.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+        _LIBC.inotify_rm_watch.restype = ctypes.c_int
+    return _LIBC
+
+
+def _parse_background_apps(text):
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line and not line.startswith('#'):
+            return True
+    return False
+
+
+def _parse_legacy_keep_awake(text):
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith('keep_awake'):
+            continue
+        key, sep, val = line.partition('=')
+        if sep and key.strip() == 'keep_awake':
+            val = val.split('#', 1)[0]
+            for item in val.split(','):
+                if item.strip():
+                    return True
+    return False
+
+
+class BackgroundApps:
+    """Inotify-cached check for user-configured background-awake apps."""
+
+    def __init__(self, home):
+        self.home = Path(home)
+        self.config_root = self.home / '.config'
+        self.config_dir = self.config_root / 'ztos'
+        self.apps_file = self.config_dir / 'background-apps'
+        self.legacy_file = self.config_dir / 'android.conf'
+        self._libc = _libc()
+        self._fd = self._libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if self._fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        self._watches = {}  # Path -> wd
+        self._dirty = True
+        self._cached = False
+        self._sync_watches()
+
+    def fileno(self):
+        return self._fd
+
+    def _sync_watches(self):
+        for target in (self.home, self.config_root, self.config_dir):
+            if target.is_dir():
+                if target not in self._watches:
+                    wd = self._libc.inotify_add_watch(
+                        self._fd, os.fsencode(str(target)), DIR_MASK)
+                    if wd >= 0:
+                        self._watches[target] = wd
+            else:
+                wd = self._watches.pop(target, None)
+                if wd is not None:
+                    self._libc.inotify_rm_watch(self._fd, wd)
+
+    def _drain(self):
+        saw = False
+        while True:
+            try:
+                data = os.read(self._fd, 4096)
+                if data:
+                    saw = True
+                else:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+        return saw
+
+    def held(self):
+        if self._drain():
+            self._dirty = True
+            self._sync_watches()
+        if self._dirty:
+            held = False
+            try:
+                held = _parse_background_apps(self.apps_file.read_text(encoding='utf-8'))
+            except OSError:
+                pass
+            if not held:
+                try:
+                    held = _parse_legacy_keep_awake(self.legacy_file.read_text(encoding='utf-8'))
+                except OSError:
+                    pass
+            self._cached = held
+            self._dirty = False
+            self._sync_watches()
+        return self._cached
+
+    def close(self):
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+        self._watches.clear()
+
+
+_BG_CACHE = None
+
+
+def background_apps_active():
+    global _BG_CACHE
+    if _BG_CACHE is None:
+        _BG_CACHE = BackgroundApps(ztos_user.home())
+    return _BG_CACHE.held()
+
+
+def write(path, text):
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
+
+
+def run(argv):
+    return subprocess.run(argv, check=False, capture_output=True, text=True)
+
+
+def log(msg):
+    ts = time.strftime('%Y-%m-%d %H:%M:%S')
+    line = f'{ts} {msg}\n'
+    print(f'zrn-sleepd: {msg}', file=sys.stderr, flush=True)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_MAX_BYTES:
+            data = LOG_FILE.read_text(encoding='utf-8', errors='replace').splitlines()[-400:]
+            LOG_FILE.write_text('\n'.join(data) + '\n', encoding='utf-8')
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def setup():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    INHIBIT_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(RUN_DIR, 0o755)
+    os.chmod(INHIBIT_DIR, 0o1777)
+
+
+def _atomic_write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.new')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def _read_kv(path):
+    out = {}
+    try:
+        for line in Path(path).read_text(encoding='utf-8', errors='replace').splitlines():
+            k, sep, v = line.partition('=')
+            if sep:
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def screen_off():
+    return _read_kv(PERFD_STATUS).get('screen') == 'off'
+
+
+def audio_active():
+    val = _read_kv(PERFD_STATUS).get('tickle_audio', '0')
+    try:
+        return int(val) > 0
+    except ValueError:
+        return False
+
+
+def call_active():
+    call = _read_kv(MODEM_STATUS).get('call', '')
+    return bool(call) and call != 'idle'
+
+
+def charger_online():
+    ps_dir = Path('/sys/class/power_supply')
+    if not ps_dir.is_dir():
+        return False
+    for entry in ps_dir.iterdir():
+        try:
+            ptype = (entry / 'type').read_text(encoding='utf-8').strip()
+            if ptype == 'Battery':
+                continue
+            online = (entry / 'online').read_text(encoding='utf-8').strip()
+            if online == '1':
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def active_inhibitor():
+    """Return (name, next_expiry_epoch_or_None) for the first active inhibitor."""
+    if not INHIBIT_DIR.is_dir():
+        return None, None
+    now = time.time()
+    soonest = None
+    found = None
+    for entry in sorted(INHIBIT_DIR.iterdir()):
+        if entry.name.startswith('.') or not entry.is_file():
+            continue
+        if entry.name.startswith('timed-'):
+            try:
+                exp = entry.stat().st_mtime
+            except OSError:
+                continue
+            if exp <= now:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+                continue
+            if soonest is None or exp < soonest:
+                soonest = exp
+            if found is None:
+                found = entry.name
+        elif found is None:
+            found = entry.name
+    return found, soonest
+
+
+def why_awake():
+    if not ENABLED.exists():
+        return 'disabled'
+    if not screen_off():
+        return 'screen on'
+    if background_apps_active():
+        return 'background apps'
+    if charger_online():
+        return 'charger'
+    if audio_active():
+        return 'audio'
+    if call_active():
+        return 'call'
+    inhibitor, _ = active_inhibitor()
+    if inhibitor:
+        return f'inhibit ({inhibitor})'
+    return None
+
+
+def wants_doze_alarm():
+    """Only schedule periodic RTC doze wakeups when push/WhatsApp notifier asks for them."""
+    rt = ztos_user.runtime()
+    wa_status = rt / 'ztos-whatsapp-notify.status'
+    if _read_kv(wa_status).get('paired') == '1':
+        return DOZE_S
+    push_state = rt / 'zrn-pushd/status'
+    if push_state.exists():
+        return DOZE_S
+    return 0
+
+
+def _sleep_mode():
+    try:
+        states = SYS_POWER_STATE.read_text(encoding='utf-8').split()
+        if 'freeze' in states:
+            return 'freeze'
+        if 'mem' in states:
+            return 'mem'
+    except OSError:
+        pass
+    return 'freeze'
+
+
+def _wakeup_counts():
+    counts = {}
+    wk = Path('/sys/class/wakeup')
+    if not wk.is_dir():
+        return counts
+    for entry in wk.iterdir():
+        try:
+            name = (entry / 'name').read_text(encoding='utf-8').strip()
+            cnt = int((entry / 'event_count').read_text(encoding='utf-8').strip())
+            counts[f'{entry.name}:{name}'] = cnt
+        except (OSError, ValueError):
+            continue
+    return counts
+
+
+def _classify_wake(before, after, alarm_s, slept):
+    for key, cnt in after.items():
+        if cnt <= before.get(key, 0):
+            continue
+        low = key.lower()
+        if 'key' in low or 'gpio-keys' in low or 'pwrkey' in low:
+            return 'key'
+        if 'rtc' in low or 'alarm' in low:
+            return 'rtc'
+        if 'max77865' in low or 's2mm005' in low or 'charger' in low or 'muic' in low:
+            return 'charger'
+        if 'bt' in low or 'hci' in low or 'blue' in low:
+            return 'bt'
+        if 'modem' in low or 'shannon' in low:
+            return 'modem'
+    if charger_online():
+        return 'charger'
+    if alarm_s and slept >= max(1.0, alarm_s - 2.0):
+        return 'rtc'
+    if not screen_off():
+        return 'key'
+    return 'other'
+
+
+def write_status(state, why='', sleeps=0, wakes=0, last='', slept=0):
+    text = (
+        f'state={state}\n'
+        f'why={why}\n'
+        f'sleeps={sleeps}\n'
+        f'wakes={wakes}\n'
+        f'last={last}\n'
+        f'slept={int(round(slept))}\n'
+    )
+    _atomic_write(STATUS_FILE, text)
+
+
+def _brcmfmac_devices():
+    if not BRCM_PCI_DIR.is_dir():
+        return []
+    return [
+        entry.name
+        for entry in sorted(BRCM_PCI_DIR.iterdir())
+        if ':' in entry.name and entry.is_symlink()
+    ]
+
+
+def _nm_wifi_enabled():
+    res = run(['nmcli', '-t', '-f', 'WIFI', 'general'])
+    return res.returncode == 0 and res.stdout.strip().startswith('enabled')
+
+
+def _has_key_wakeup(before):
+    after = _wakeup_counts()
+    for key, cnt in after.items():
+        if cnt <= before.get(key, 0):
+            continue
+        low = key.lower()
+        if 'key' in low or 'gpio-keys' in low or 'pwrkey' in low:
+            return True
+    return False
+
+
+def _rebind_brcmfmac(unbound, wait_for_screen_wifi):
+    if not unbound:
+        return
+    want_wifi = _nm_wifi_enabled()
+    if not want_wifi and wait_for_screen_wifi:
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            if _nm_wifi_enabled():
+                want_wifi = True
+                break
+
+    if want_wifi:
+        run(['rfkill', 'unblock', 'wifi'])
+
+    for dev in unbound:
+        try:
+            write(BRCM_PCI_DIR / 'bind', f'{dev}\n')
+        except OSError as e:
+            log(f'wifi bind {dev} failed: {e}')
+
+    if want_wifi:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            ready = all(
+                list((BRCM_PCI_DIR / dev / 'ieee80211').glob('*/rfkill*'))
+                for dev in unbound
+            )
+            if ready:
+                break
+            time.sleep(0.1)
+        run(['rfkill', 'unblock', 'wifi'])
+        if not _nm_wifi_enabled():
+            run(['nmcli', 'radio', 'wifi', 'on'])
+
+
+def cycle(alarm_s=None):
+    if background_apps_active():
+        return ('background apps', 0)
+
+    mode = _sleep_mode()
+    if alarm_s and alarm_s > 0:
+        try:
+            write(RTC_WAKEALARM, '0\n')
+            write(RTC_WAKEALARM, f'{int(time.time()) + int(alarm_s)}\n')
+        except OSError as e:
+            log(f'wakealarm failed: {e}')
+
+    unbound = []
+    for dev in _brcmfmac_devices():
+        try:
+            write(BRCM_PCI_DIR / 'unbind', f'{dev}\n')
+            unbound.append(dev)
+        except OSError as e:
+            log(f'wifi unbind {dev} failed: {e}')
+    if unbound:
+        time.sleep(0.1)
+
+    before = _wakeup_counts()
+    t_boot0 = time.clock_gettime(time.CLOCK_BOOTTIME)
+    t_mono0 = time.clock_gettime(time.CLOCK_MONOTONIC)
+    err_reason = None
+    try:
+        write(SYS_POWER_STATE, f'{mode}\n')
+    except OSError as e:
+        err_reason = 'aborted' if e.errno == errno.EBUSY else 'failed'
+        log(f'sleep {err_reason}: {e}')
+    finally:
+        if alarm_s and alarm_s > 0:
+            try:
+                write(RTC_WAKEALARM, '0\n')
+            except OSError:
+                pass
+        _rebind_brcmfmac(unbound, (not screen_off()) or _has_key_wakeup(before))
+
+    t_boot1 = time.clock_gettime(time.CLOCK_BOOTTIME)
+    t_mono1 = time.clock_gettime(time.CLOCK_MONOTONIC)
+    slept = max(0.0, (t_boot1 - t_boot0) - (t_mono1 - t_mono0))
+    if slept < 0.05:
+        slept = max(0.0, t_boot1 - t_boot0)
+
+    if err_reason:
+        reason = err_reason
+    else:
+        after = _wakeup_counts()
+        reason = _classify_wake(before, after, alarm_s, slept)
+    log(f'woke: {reason} (asleep {slept:.1f}s, mode={mode}) wake_stat=s2idle')
+    return (reason, slept)
+
+
+class _EventWatcher:
+    """Watches /run/zrnperfd.status, /var/lib/zrn-sleep, inhibit dir, and uevents."""
+
+    def __init__(self):
+        self._libc = _libc()
+        self.infd = self._libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        self.wds = {}
+        self._add(Path('/run'))
+        self._add(STATE_DIR)
+        self._add(INHIBIT_DIR)
+        self._add(MODEM_STATUS.parent if MODEM_STATUS.parent.is_dir() else Path('/run'))
+        self.uev = -1
+        try:
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, 15)
+            sock.bind((0, 1))
+            self.uev = sock
+        except OSError:
+            self.uev = None
+
+    def _add(self, path):
+        if self.infd < 0 or not path.is_dir() or path in self.wds:
+            return
+        wd = self._libc.inotify_add_watch(self.infd, os.fsencode(str(path)), DIR_MASK)
+        if wd >= 0:
+            self.wds[path] = wd
+
+    def drain_inotify(self):
+        if self.infd < 0:
+            return
+        while True:
+            try:
+                data = os.read(self.infd, 4096)
+                if not data:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+        if MODEM_STATUS.parent.is_dir():
+            self._add(MODEM_STATUS.parent)
+        self._add(INHIBIT_DIR)
+
+    def drain_uevent(self):
+        if not self.uev:
+            return
+        while True:
+            try:
+                self.uev.recv(4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def close(self):
+        if self.infd >= 0:
+            os.close(self.infd)
+            self.infd = -1
+        if self.uev:
+            self.uev.close()
+            self.uev = None
+
+
+def daemon():
+    running = True
+
+    def stop(*_args):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    watcher = _EventWatcher()
+    bg = BackgroundApps(ztos_user.home())
+    poller = select.poll()
+    if watcher.infd >= 0:
+        poller.register(watcher.infd, select.POLLIN)
+    if watcher.uev:
+        poller.register(watcher.uev.fileno(), select.POLLIN)
+    poller.register(bg.fileno(), select.POLLIN)
+
+    sleeps = 0
+    wakes = 0
+    last_reason = ''
+    last_slept = 0.0
+    screen_off_since = None
+    doze_until = 0.0
+    backoff_s = 0
+    backoff_until = 0.0
+    last_status = None
+
+    def publish(state, why):
+        nonlocal last_status
+        snap = (state, why, sleeps, wakes, last_reason, int(round(last_slept)))
+        if snap != last_status:
+            write_status(state, why, sleeps, wakes, last_reason, last_slept)
+            last_status = snap
+
+    try:
+        while running:
+            now_mono = time.monotonic()
+            if not ENABLED.exists():
+                why = 'disabled'
+            elif not screen_off():
+                why = 'screen on'
+            elif bg.held():
+                why = 'background apps'
+            elif charger_online():
+                why = 'charger'
+            elif audio_active():
+                why = 'audio'
+            elif call_active():
+                why = 'call'
+            else:
+                inh, inh_exp = active_inhibitor()
+                why = f'inhibit ({inh})' if inh else None
+
+            if not screen_off():
+                screen_off_since = None
+                backoff_s = 0
+                backoff_until = 0.0
+                doze_until = 0.0
+            elif screen_off_since is None:
+                screen_off_since = now_mono
+
+            timeout_ms = -1
+            if why:
+                publish('awake', why)
+                if why.startswith('inhibit ('):
+                    _, inh_exp = active_inhibitor()
+                    if inh_exp is not None:
+                        timeout_ms = max(100, int((inh_exp - time.time()) * 1000) + 50)
+            else:
+                ready_at = max(screen_off_since + SETTLE_S, doze_until, backoff_until)
+                if now_mono < ready_at:
+                    why_wait = 'doze window' if now_mono < doze_until else 'backoff' if now_mono < backoff_until else 'settling'
+                    publish('awake', why_wait)
+                    timeout_ms = max(50, int((ready_at - now_mono) * 1000))
+                else:
+                    publish('sleeping', '')
+                    sleeps += 1
+                    reason, slept = cycle(wants_doze_alarm())
+                    wakes += 1
+                    last_reason = reason
+                    last_slept = slept
+                    if reason in ('aborted', 'failed'):
+                        backoff_s = min(60, max(5, backoff_s * 2 if backoff_s else 5))
+                        backoff_until = time.monotonic() + backoff_s
+                    else:
+                        backoff_s = 0
+                        backoff_until = 0.0
+                    if reason == 'rtc':
+                        doze_until = time.monotonic() + DOZE_WINDOW_S
+                    publish('awake', reason)
+                    continue
+
+            try:
+                events = poller.poll(timeout_ms)
+            except InterruptedError:
+                continue
+            for fd, _ in events:
+                if fd == watcher.infd:
+                    watcher.drain_inotify()
+                elif watcher.uev and fd == watcher.uev.fileno():
+                    watcher.drain_uevent()
+                elif fd == bg.fileno():
+                    bg.held()
+    finally:
+        watcher.close()
+        bg.close()
+
+
+def _cmd_enable():
+    setup()
+    ENABLED.touch(exist_ok=True)
+    run(['systemctl', 'start', '--no-block', 'zrn-sleepd.service'])
+
+
+def _cmd_disable():
+    setup()
+    try:
+        ENABLED.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _cmd_wowlan(val):
+    setup()
+    WAKE_WAYDROID.write_text('1\n' if val == 'on' else '0\n', encoding='utf-8')
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else 'status'
+    if cmd == 'daemon':
+        setup()
+        log('backend up')
+        daemon()
+    elif cmd == 'once':
+        if background_apps_active():
+            log('sleep refused: background apps')
+            sys.exit(1)
+        secs = int(sys.argv[2]) if len(sys.argv) > 2 else 5
+        setup()
+        write_status('sleeping', 'manual test')
+        reason, slept = cycle(secs)
+        write_status('awake', reason, sleeps=1, wakes=1, last=reason, slept=slept)
+    elif cmd == 'enable':
+        _cmd_enable()
+    elif cmd == 'disable':
+        _cmd_disable()
+    elif cmd == 'wowlan' and len(sys.argv) > 2 and sys.argv[2] in ('on', 'off'):
+        _cmd_wowlan(sys.argv[2])
+    elif cmd == 'status':
+        if STATUS_FILE.exists():
+            sys.stdout.write(STATUS_FILE.read_text(encoding='utf-8'))
+        else:
+            print('state=off')
+    elif cmd == 'log':
+        if LOG_FILE.exists():
+            sys.stdout.write(LOG_FILE.read_text(encoding='utf-8'))
+    else:
+        print('usage: zrn-sleepd {daemon|once [secs]|enable|disable|wowlan on|off|status|log}', file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == '__main__':
+    main()

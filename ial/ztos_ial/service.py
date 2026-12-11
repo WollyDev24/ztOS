@@ -79,12 +79,29 @@ class Device(Backend):
         }
 
 
+PERFD_STATUS = '/run/zrnperfd.status'
+
+
+def _screen_on():
+    try:
+        with open(PERFD_STATUS, 'r') as stream:
+            for line in stream:
+                if line.strip() == 'screen=off':
+                    return False
+    except OSError:
+        pass
+    return True
+
+
 class Service:
     def __init__(self):
         self.manifest = manifests.load()
         self.backends = {}
         self.info = {}
         self.last = {}
+        self._poll_timers = {}
+        self._screen = _screen_on()
+        self._status_monitor = None
         missing = []
         for name in INTERFACES:
             if name == 'Device1':
@@ -108,15 +125,54 @@ class Service:
     # ---- D-Bus ----
 
     def start(self, connection):
+        self._connection = connection
+        self._screen = _screen_on()
+        try:
+            self._status_monitor = Gio.File.new_for_path(PERFD_STATUS).monitor_file(
+                Gio.FileMonitorFlags.NONE, None)
+            self._status_monitor.connect('changed', self._on_perfd_status)
+        except Exception:
+            self._status_monitor = None
         for name, backend in self.backends.items():
             info = spec(name)
             self.info[name] = info
             connection.register_object(object_path(name), info, self._method(name),
                                        self._get(name), None)
             if backend.poll_s:
-                GLib.timeout_add_seconds(backend.poll_s, self._poll, connection, name)
+                self._schedule_poll(connection, name)
         log(f'serving {", ".join(sorted(self.backends))} for '
             f'{self.manifest.get("device", {}).get("codename", "generic")}')
+
+    def _poll_interval(self, name):
+        poll_s = self.backends[name].poll_s
+        return poll_s if self._screen else max(poll_s, 60)
+
+    def _schedule_poll(self, connection, name):
+        old = self._poll_timers.pop(name, None)
+        if old:
+            GLib.source_remove(old)
+        tid = GLib.timeout_add_seconds(self._poll_interval(name), self._poll_tick, connection, name)
+        self._poll_timers[name] = tid
+
+    def _poll_tick(self, connection, name):
+        self._poll_timers.pop(name, None)
+        self._poll(connection, name)
+        self._schedule_poll(connection, name)
+        return False
+
+    def _on_perfd_status(self, _monitor, _file, _other, event):
+        if event not in (Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.CHANGED,
+                         Gio.FileMonitorEvent.CHANGES_DONE_HINT):
+            return
+        now_on = _screen_on()
+        if now_on == self._screen:
+            return
+        self._screen = now_on
+        if now_on and hasattr(self, '_connection'):
+            for name, backend in self.backends.items():
+                if backend.poll_s:
+                    self._poll(self._connection, name)
+                    self._schedule_poll(self._connection, name)
 
     def _values(self, name):
         backend = self.backends[name]

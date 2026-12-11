@@ -55,9 +55,16 @@ bool perfial_load(void)
 			ial.cap[policy][online] = atol(value);
 			ial.has_caps = true;
 		} else if (!strncmp(line, "thermal.", 8)) {
-			for (int i = 0; i < 3; i++)
-				if (!strcmp(line + 8, thermal_names[i]))
+			const char *tname = line + 8;
+			for (int i = 0; i < 3; i++) {
+				size_t len = strlen(thermal_names[i]);
+				if (!strcmp(tname, thermal_names[i])) {
 					snprintf(ial.thermal[i], sizeof(ial.thermal[i]), "%s", value);
+				} else if (!ial.thermal[i][0] && !strncmp(tname, thermal_names[i], len) &&
+					   !strcmp(tname + len, "-thermal")) {
+					snprintf(ial.thermal[i], sizeof(ial.thermal[i]), "%s", value);
+				}
+			}
 		} else if (!strcmp(line, "thermal_unit")) {
 			ial.celsius = strcmp(value, "millicelsius") != 0;
 		} else if (!strcmp(line, "gpu_devfreq")) {

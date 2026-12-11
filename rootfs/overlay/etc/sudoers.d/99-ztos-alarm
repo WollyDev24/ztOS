@@ -1,2 +1,6 @@
 # Allow alarm user to perform power management and service controls from ztMETRO shell
-alarm ALL=(ALL) NOPASSWD: /usr/bin/systemctl, /usr/bin/reboot, /usr/bin/touch
+alarm ALL=(ALL) NOPASSWD: /usr/bin/systemctl, /usr/bin/reboot, /usr/bin/touch, \
+	/usr/local/sbin/zrn-sleepd enable, /usr/local/sbin/zrn-sleepd disable, \
+	/usr/local/sbin/zrn-sleepd wowlan on, /usr/local/sbin/zrn-sleepd wowlan off, \
+	/usr/local/sbin/zrn-sleepd once *, /usr/local/sbin/zrn-sleepd status, \
+	/usr/local/sbin/zrn-sleepd log

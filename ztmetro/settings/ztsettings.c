@@ -819,6 +819,7 @@ static void config_save(void) {
 	rename(tmp, path);
 
 	if (system("pkill -HUP -x ztmetro 2>/dev/null") != 0) {}
+	if (system("ztos-twrp-theme-sync >/dev/null 2>&1 &") != 0) {}
 }
 
 static char *nm_field(char **cursor) {

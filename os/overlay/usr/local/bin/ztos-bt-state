@@ -1,49 +1,193 @@
-#!/bin/sh
-# Bluetooth, as the shell shows it: every 2 s, into $XDG_RUNTIME_DIR/ztos-bt,
-#   on=0|1  connected=NAME  battery=PERCENT  streaming=0|1
-# (the status bar's icon), and the Settings tile's live back while a device
-# is connected ($XDG_RUNTIME_DIR/ztos-live/ztsettings). One of it runs per
-# session; the shell starts it.
-f=${XDG_RUNTIME_DIR:-/tmp}/ztos-bt
-live=${XDG_RUNTIME_DIR:-/tmp}/ztos-live
-demoloop=${XDG_RUNTIME_DIR:-/tmp}/ztos-demoloop.active
-mkdir -p "$live"
-while :; do
-	on=0 name= battery= streaming=0
-	if bluetoothctl show 2>/dev/null | grep -q "Powered: yes"; then
-		on=1
-		mac=$(bluetoothctl devices Connected 2>/dev/null | awk 'NR == 1 { print $2 }')
-		if [ -n "$mac" ]; then
-			info=$(bluetoothctl info "$mac" 2>/dev/null)
-			name=$(printf '%s\n' "$info" | sed -n 's/^\tAlias: //p')
-			battery=$(printf '%s\n' "$info" | sed -n 's/.*Battery Percentage: .*(\([0-9]*\)).*/\1/p')
-			pactl list short sinks 2>/dev/null | grep "bluez_output" | grep -q RUNNING && streaming=1
-		fi
-	fi
-	printf 'on=%s\nconnected=%s\nbattery=%s\nstreaming=%s\n' "$on" "$name" "$battery" "$streaming" > "$f.new"
-	mv "$f.new" "$f"
-	if [ -n "$name" ]; then
-		{
-			echo "title=Bluetooth"
-			echo "line=$name"
-			if [ -n "$battery" ]; then echo "line=battery $battery%"; else echo "line=connected"; fi
-			[ "$streaming" = 1 ] && echo "line=playing"
-			echo "count=0"
-		} > "$live/ztsettings.new"
-		cmp -s "$live/ztsettings.new" "$live/ztsettings" && rm -f "$live/ztsettings.new" ||
-			mv "$live/ztsettings.new" "$live/ztsettings"
-	elif [ -e "$demoloop" ]; then
-		{
-			echo 'title=Settings'
-			echo 'line=Display and sound'
-			echo 'line=Accounts and apps'
-			echo 'line=Personalize your phone'
-			echo 'count=0'
-		} > "$live/ztsettings.new"
-		cmp -s "$live/ztsettings.new" "$live/ztsettings" && rm -f "$live/ztsettings.new" ||
-			mv "$live/ztsettings.new" "$live/ztsettings"
-	else
-		rm -f "$live/ztsettings"
-	fi
-	sleep 2
-done
+#!/usr/bin/python3
+"""Bluetooth status for ztMETRO and Settings, event-driven over BlueZ D-Bus.
+
+Writes $XDG_RUNTIME_DIR/ztos-bt (on=0|1, connected=NAME, battery=PERCENT,
+streaming=0|1) and $XDG_RUNTIME_DIR/ztos-live/ztsettings only when state changes.
+"""
+import os
+import signal
+import sys
+
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib  # noqa: E402
+
+BLUEZ = 'org.bluez'
+ADAPTER_IFACE = 'org.bluez.Adapter1'
+DEVICE_IFACE = 'org.bluez.Device1'
+BATTERY_IFACE = 'org.bluez.Battery1'
+TRANSPORT_IFACE = 'org.bluez.MediaTransport1'
+OBJMGR_IFACE = 'org.freedesktop.DBus.ObjectManager'
+PROPS_IFACE = 'org.freedesktop.DBus.Properties'
+
+
+def atomic_write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f'{path}.new'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+class BtStateMonitor:
+    def __init__(self, loop):
+        self.loop = loop
+        self.runtime = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
+        self.bt_path = os.path.join(self.runtime, 'ztos-bt')
+        self.live_dir = os.path.join(self.runtime, 'ztos-live')
+        self.settings_path = os.path.join(self.live_dir, 'ztsettings')
+        self.demoloop_path = os.path.join(self.runtime, 'ztos-demoloop.active')
+        self.objects = {}
+        self.last_bt = None
+        self.last_settings = None
+        self.conn = None
+        self.subs = []
+        self.demo_monitor = None
+
+    def start(self):
+        os.makedirs(self.live_dir, exist_ok=True)
+        self.conn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.subs.append(self.conn.signal_subscribe(
+            BLUEZ, OBJMGR_IFACE, 'InterfacesAdded', None, None,
+            Gio.DBusSignalFlags.NONE, self._on_ifaces_added))
+        self.subs.append(self.conn.signal_subscribe(
+            BLUEZ, OBJMGR_IFACE, 'InterfacesRemoved', None, None,
+            Gio.DBusSignalFlags.NONE, self._on_ifaces_removed))
+        self.subs.append(self.conn.signal_subscribe(
+            BLUEZ, PROPS_IFACE, 'PropertiesChanged', None, None,
+            Gio.DBusSignalFlags.NONE, self._on_props_changed))
+        self.watch_id = Gio.bus_watch_name_on_connection(
+            self.conn, BLUEZ, Gio.BusNameWatcherFlags.NONE,
+            self._on_bluez_up, self._on_bluez_down)
+        try:
+            self.demo_monitor = Gio.File.new_for_path(self.demoloop_path).monitor_file(
+                Gio.FileMonitorFlags.NONE, None)
+            self.demo_monitor.connect('changed', lambda *_: self.sync())
+        except Exception:
+            self.demo_monitor = None
+        self.sync()
+
+    def _on_bluez_up(self, _conn, _name, _owner):
+        try:
+            res = self.conn.call_sync(
+                BLUEZ, '/', OBJMGR_IFACE, 'GetManagedObjects',
+                None, GLib.VariantType('(a{oa{sa{sv}}})'),
+                Gio.DBusCallFlags.NONE, 5000, None)
+            self.objects = res.unpack()[0]
+        except Exception:
+            self.objects = {}
+        self.sync()
+
+    def _on_bluez_down(self, _conn, _name):
+        self.objects = {}
+        self.sync()
+
+    def _on_ifaces_added(self, _conn, _sender, _path, _iface, _signal, params):
+        path, ifaces = params.unpack()
+        entry = self.objects.setdefault(path, {})
+        entry.update(ifaces)
+        self.sync()
+
+    def _on_ifaces_removed(self, _conn, _sender, _path, _iface, _signal, params):
+        path, ifaces = params.unpack()
+        entry = self.objects.get(path)
+        if entry:
+            for iface in ifaces:
+                entry.pop(iface, None)
+            if not entry:
+                self.objects.pop(path, None)
+        self.sync()
+
+    def _on_props_changed(self, _conn, _sender, path, _iface, _signal, params):
+        iface, changed, invalidated = params.unpack()
+        if iface not in (ADAPTER_IFACE, DEVICE_IFACE, BATTERY_IFACE, TRANSPORT_IFACE):
+            return
+        entry = self.objects.setdefault(path, {}).setdefault(iface, {})
+        entry.update(changed)
+        for prop in invalidated:
+            entry.pop(prop, None)
+        self.sync()
+
+    def compute(self):
+        on = 0
+        name = ''
+        battery = ''
+        streaming = 0
+        for path in sorted(self.objects):
+            adapter = self.objects[path].get(ADAPTER_IFACE)
+            if adapter and adapter.get('Powered'):
+                on = 1
+                break
+        if on:
+            for path in sorted(self.objects):
+                ifaces = self.objects[path]
+                dev = ifaces.get(DEVICE_IFACE)
+                if dev and dev.get('Connected'):
+                    name = str(dev.get('Alias') or dev.get('Name') or '')
+                    bat = ifaces.get(BATTERY_IFACE)
+                    if bat and 'Percentage' in bat:
+                        battery = str(int(bat['Percentage']))
+                    break
+            if name:
+                for path in sorted(self.objects):
+                    tr = self.objects[path].get(TRANSPORT_IFACE)
+                    if tr and tr.get('State') == 'active':
+                        streaming = 1
+                        break
+        bt_text = f'on={on}\nconnected={name}\nbattery={battery}\nstreaming={streaming}\n'
+        if name:
+            line2 = f'line=battery {battery}%' if battery else 'line=connected'
+            extra = 'line=playing\n' if streaming else ''
+            settings_text = f'title=Bluetooth\nline={name}\n{line2}\n{extra}count=0\n'
+        elif os.path.exists(self.demoloop_path):
+            settings_text = (
+                'title=Settings\n'
+                'line=Display and sound\n'
+                'line=Accounts and apps\n'
+                'line=Personalize your phone\n'
+                'count=0\n'
+            )
+        else:
+            settings_text = None
+        return bt_text, settings_text
+
+    def sync(self):
+        bt_text, settings_text = self.compute()
+        if bt_text != self.last_bt or not os.path.exists(self.bt_path):
+            atomic_write(self.bt_path, bt_text)
+            self.last_bt = bt_text
+        if settings_text is None:
+            if self.last_settings is not None or os.path.exists(self.settings_path):
+                try:
+                    os.unlink(self.settings_path)
+                except FileNotFoundError:
+                    pass
+                self.last_settings = None
+        elif settings_text != self.last_settings or not os.path.exists(self.settings_path):
+            atomic_write(self.settings_path, settings_text)
+            self.last_settings = settings_text
+
+
+def main():
+    loop = GLib.MainLoop()
+    mon = BtStateMonitor(loop)
+
+    def stop(*_args):
+        loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, stop)
+        except Exception:
+            signal.signal(sig, lambda *_: loop.quit())
+
+    mon.start()
+    loop.run()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

@@ -459,6 +459,20 @@ def classify(sink, devices):
     return "speaker"
 
 
+def _has_filter_chain_deps():
+    ladspa_dirs = [p for p in os.environ.get("LADSPA_PATH", "").split(":") if p]
+    ladspa_dirs += ["/usr/lib64/ladspa", "/usr/lib/ladspa", "/usr/lib"]
+    if not any(os.path.exists(os.path.join(d, "lsp-plugins-ladspa.so")) for d in ladspa_dirs):
+        return False
+    for root in ("/usr/lib", "/usr/lib64"):
+        if os.path.isdir(root):
+            for name in os.listdir(root):
+                if name.startswith("pipewire-") and os.path.exists(
+                        os.path.join(root, name, "libpipewire-module-filter-chain.so")):
+                    return True
+    return False
+
+
 class Daemon:
     def __init__(self):
         self.cfg = default_config()
@@ -479,6 +493,8 @@ class Daemon:
         self.state_at = 0.0
         self.eval_at = 0.0
         self.retry_at = 0.0
+        self.fail_count = 0
+        self.chain_disabled_logged = False
         self.last_flush = 0.0
         self.sub = None
         self.sock = None
@@ -598,6 +614,13 @@ class Daemon:
     def rebuild(self):
         if self.target is None:
             return
+        if not _has_filter_chain_deps():
+            if not self.chain_disabled_logged:
+                log("lsp-plugins-ladspa or filter-chain module not installed; filter chain disabled")
+                self.chain_disabled_logged = True
+            self.retry_at = 0.0
+            self.eval_at = 0.0
+            return
         # never a storm: a graph is rebuilt at most once in four seconds
         wait = self.last_build + 4.0 - time.time()
         if wait > 0:
@@ -627,8 +650,12 @@ class Daemon:
         if self.node_id is None:
             log("chain did not come up")
             self.stop_chain()
-            self.retry_at = time.time() + 3
+            self.fail_count += 1
+            backoff = min(300, 3 * (2 ** min(self.fail_count - 1, 7)))
+            self.retry_at = time.time() + backoff
             return
+        self.fail_count = 0
+        self.chain_disabled_logged = False
         self.applied = dict(ctl)
         self.open_cli()
         self.set_default()
@@ -831,76 +858,100 @@ class Daemon:
 
     def run(self):
         self.start()
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+        signal.signal(signal.SIGCHLD, lambda *a: None)
         signal.signal(signal.SIGTERM, lambda *a: setattr(self, "running", False))
         signal.signal(signal.SIGINT, lambda *a: setattr(self, "running", False))
         self.eval_at = time.time()
-        while self.running:
-            now = time.time()
-            self.open_sub()
-            fds = [self.sock]
-            if self.sub:
-                fds.append(self.sub.stdout)
-            timeout = 1.0
-            if self.dirty_params or abs(self.wet - self.wet_goal) > 1e-9:
-                timeout = 0.02
-            for t in (self.save_at, self.state_at, self.eval_at):
-                if t:
-                    timeout = min(timeout, max(0.0, t - now))
-            try:
-                r, _, _ = select.select(fds, [], [], timeout)
-            except InterruptedError:
-                continue
-            now = time.time()
-            for f in r:
-                if f is self.sock:
-                    try:
-                        while True:
-                            data = self.sock.recv(4096)
-                            self.command(data.decode("utf-8", "replace"))
-                    except BlockingIOError:
-                        pass
-                else:
-                    try:
-                        data = self.sub.stdout.read() or ""
-                    except (BlockingIOError, TypeError):
-                        data = ""
-                    if data == "" and self.sub.poll() is not None:
-                        self.sub = None
-                    elif "on server" in data or "on sink #" in data:
-                        self.eval_at = now + 0.4
-            if self.eval_at and now >= self.eval_at:
-                self.eval_at = 0.0
-                if not self.evaluate():
-                    self.eval_at = now + 2
-                else:
-                    # an explicit default elsewhere (the shell's output switch) becomes the output
-                    self.check_default()
-            if self.chain is not None and self.chain.poll() is not None:
-                log("chain exited")
-                self.stop_chain()
-                self.eval_at = now + 1
-            if self.chain is None and self.target and now >= self.retry_at and not self.eval_at:
-                self.eval_at = now + 1
-                self.retry_at = now + 3
-            if self.step_wet():
-                pass
-            if self.dirty_params and now - self.last_flush >= 0.015:
-                self.flush_params()
-            if self.save_at and now >= self.save_at:
-                self.save_at = 0.0
+        sub_retry_at = 0.0
+        try:
+            while self.running:
+                now = time.time()
+                if not (self.sub and self.sub.poll() is None) and now >= sub_retry_at:
+                    self.open_sub()
+                    sub_retry_at = 0.0 if self.sub else now + 2.0
+                fds = [self.sock, wake_r]
+                if self.sub:
+                    fds.append(self.sub.stdout)
+                timeout = None
+                if self.dirty_params or abs(self.wet - self.wet_goal) > 1e-9:
+                    timeout = 0.02
+                deadlines = [t for t in (self.save_at, self.state_at, self.eval_at, sub_retry_at) if t]
+                if self.chain is None and self.target and self.retry_at and not self.eval_at:
+                    deadlines.append(self.retry_at)
+                if deadlines:
+                    soonest = max(0.0, min(deadlines) - now)
+                    timeout = soonest if timeout is None else min(timeout, soonest)
                 try:
-                    self.save()
-                except OSError as e:
-                    log("save failed", e)
-            if self.state_at and now >= self.state_at:
-                self.state_at = 0.0
-                try:
-                    self.write_state()
-                except OSError:
+                    r, _, _ = select.select(fds, [], [], timeout)
+                except InterruptedError:
+                    continue
+                now = time.time()
+                for f in r:
+                    if f is wake_r:
+                        try:
+                            while os.read(wake_r, 256):
+                                pass
+                        except BlockingIOError:
+                            pass
+                    elif f is self.sock:
+                        try:
+                            while True:
+                                data = self.sock.recv(4096)
+                                self.command(data.decode("utf-8", "replace"))
+                        except BlockingIOError:
+                            pass
+                    else:
+                        try:
+                            data = self.sub.stdout.read() or ""
+                        except (BlockingIOError, TypeError):
+                            data = ""
+                        if data == "" and self.sub.poll() is not None:
+                            self.sub = None
+                        elif "on server" in data or "on sink #" in data:
+                            self.eval_at = now + 0.4
+                if self.eval_at and now >= self.eval_at:
+                    self.eval_at = 0.0
+                    if not self.evaluate():
+                        self.eval_at = now + 2
+                    else:
+                        # an explicit default elsewhere (the shell's output switch) becomes the output
+                        self.check_default()
+                if self.chain is not None and self.chain.poll() is not None:
+                    log("chain exited")
+                    self.stop_chain()
+                    self.eval_at = now + 1
+                if self.chain is None and self.target and self.retry_at and now >= self.retry_at and not self.eval_at:
+                    self.eval_at = now + 1
+                    self.retry_at = 0.0
+                if self.step_wet():
                     pass
+                if self.dirty_params and now - self.last_flush >= 0.015:
+                    self.flush_params()
+                if self.save_at and now >= self.save_at:
+                    self.save_at = 0.0
+                    try:
+                        self.save()
+                    except OSError as e:
+                        log("save failed", e)
+                if self.state_at and now >= self.state_at:
+                    self.state_at = 0.0
+                    try:
+                        self.write_state()
+                    except OSError:
+                        pass
+        finally:
+            signal.set_wakeup_fd(-1)
+            os.close(wake_r)
+            os.close(wake_w)
         self.shutdown()
 
     def check_default(self):
+        if self.chain_disabled_logged:
+            return
         cur = self.get_default()
         if cur != SINK:
             log("check_default: %r ok=%s node=%s" % (cur, self.default_ok, self.node_id))

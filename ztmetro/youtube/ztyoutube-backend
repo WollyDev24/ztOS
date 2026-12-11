@@ -388,12 +388,14 @@ def cmd_play(vid):
         "no_warnings": True,
         "format": "bestvideo[vcodec^=avc1][height<=720][fps<=30]+bestaudio/best[vcodec^=avc1][height<=720]/18/best[height<=720]/best",
         "noplaylist": True,
+        "extractor_args": {"youtube": {"player_client": ["android", "web_safari", "web"]}},
     }
     if os.path.exists(COOKIES_PATH):
         opts["cookiefile"] = COOKIES_PATH
     vurl = ""
     aurl = ""
     title = vid
+    ua = ""
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
@@ -403,8 +405,11 @@ def cmd_play(vid):
             vurl = req[0].get("url", "")
             if len(req) > 1:
                 aurl = req[1].get("url", "")
+            hdrs = req[0].get("http_headers") or info.get("http_headers") or {}
         else:
             vurl = info.get("url", "")
+            hdrs = info.get("http_headers") or {}
+        ua = hdrs.get("User-Agent", "")
     except Exception as e:
         yt_err = str(e)
         data = innertube_request("player", {"videoId": vid}) or {}
@@ -423,7 +428,7 @@ def cmd_play(vid):
     if not vurl:
         print("ERROR\tNo playable stream found")
         return
-    print(f"URL\t{clean_tsv(vurl)}\t{clean_tsv(aurl)}\t{clean_tsv(title)}")
+    print(f"URL\t{clean_tsv(vurl)}\t{clean_tsv(aurl)}\t{clean_tsv(title)}\t{clean_tsv(ua)}")
 
 
 def main():

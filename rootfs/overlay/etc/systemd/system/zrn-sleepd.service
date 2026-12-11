@@ -1,0 +1,12 @@
+[Unit]
+Description=zrn-sleepd: s2idle SoC sleep manager
+After=zrnperfd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/zrn-sleepd daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

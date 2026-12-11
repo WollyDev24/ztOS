@@ -1,8 +1,0 @@
-# Composer and send on the demo channel.
-show channel 401
-tap 500 2830
-text hello from the headless script
-render out/composer.png
-tap 1320 2830
-wait 300
-render out/sent.png

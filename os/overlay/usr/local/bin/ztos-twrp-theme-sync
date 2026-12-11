@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Generate /media/0/TWRP/theme/ui.zip styled in Metro OLED using ztOS's accent."""
+
+import argparse
+import os
+import pwd
+import re
+import struct
+import zipfile
+import zlib
+from pathlib import Path
+
+DEFAULT_ACCENT = (0x00, 0x50, 0xEF)  # cobalt blue
+
+ACCENTS = {
+    "lime": 0xA4C400,
+    "green": 0x60A917,
+    "emerald": 0x008A00,
+    "teal": 0x00ABA9,
+    "cyan": 0x1BA1E2,
+    "cobalt": 0x0050EF,
+    "indigo": 0x6A00FF,
+    "violet": 0xAA00FF,
+    "pink": 0xF472D0,
+    "magenta": 0xD80073,
+    "crimson": 0xA20025,
+    "red": 0xE51400,
+    "orange": 0xFA6800,
+    "amber": 0xF0A30A,
+    "yellow": 0xE3C800,
+    "brown": 0x825A2C,
+    "olive": 0x6D8764,
+    "steel": 0x647687,
+    "mauve": 0x76608A,
+    "taupe": 0x87794E,
+}
+
+
+def resolve_user_home() -> Path:
+    """Find the phone user's home directory, matching /usr/lib/ztos/user.sh."""
+    user = None
+    conf = Path(os.environ.get("ZTOS_USER_CONF", "/etc/ztos/user.conf"))
+    if conf.is_file():
+        for line in conf.read_text(errors="ignore").splitlines():
+            m = re.match(r"^\s*ZTOS_USER\s*=\s*['\"]?([^'\"\s]+)", line)
+            if m:
+                user = m.group(1)
+                break
+    try:
+        pw = pwd.getpwnam(user) if user else pwd.getpwuid(1000)
+        return Path(pw.pw_dir)
+    except KeyError:
+        return Path(os.environ.get("HOME", "/root"))
+
+
+def parse_accent(config_path: Path) -> tuple[int, int, int]:
+    """Read `accent` from ~/.config/ztmetro/config; fall back to cobalt blue."""
+    if not config_path.is_file():
+        return DEFAULT_ACCENT
+    for raw in config_path.read_text(errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = (part.strip() for part in line.split("=", 1))
+        if k != "accent":
+            continue
+        low = v.lower()
+        if low in ACCENTS:
+            c = ACCENTS[low]
+            return ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)
+        hx = low[1:] if low.startswith("#") else low
+        if re.fullmatch(r"[0-9a-f]{6}", hx):
+            c = int(hx, 16)
+            return ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)
+    return DEFAULT_ACCENT
+
+
+class Canvas:
+    """Minimal RGBA rasterizer with pure-stdlib PNG encoding."""
+
+    def __init__(self, w: int, h: int, bg=(0, 0, 0, 0)):
+        self.w = w
+        self.h = h
+        self.buf = bytearray(bytes(bg) * (w * h))
+
+    def blend_px(self, x: int, y: int, rgba):
+        if x < 0 or y < 0 or x >= self.w or y >= self.h:
+            return
+        sa = rgba[3]
+        if sa == 0:
+            return
+        i = (y * self.w + x) * 4
+        if sa == 255:
+            self.buf[i:i + 4] = bytes(rgba)
+            return
+        da = self.buf[i + 3]
+        inv = 255 - sa
+        out_a = sa + (da * inv) // 255
+        if out_a == 0:
+            return
+        for c in range(3):
+            v = (rgba[c] * sa + self.buf[i + c] * da * inv // 255) // out_a
+            self.buf[i + c] = 255 if v > 255 else v
+        self.buf[i + 3] = 255 if out_a > 255 else out_a
+
+    def fill_rect(self, x: int, y: int, w: int, h: int, rgba):
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(self.w, x + w), min(self.h, y + h)
+        if x0 >= x1 or y0 >= y1:
+            return
+        if rgba[3] == 255:
+            row = bytes(rgba) * (x1 - x0)
+            for yy in range(y0, y1):
+                i = (yy * self.w + x0) * 4
+                self.buf[i:i + len(row)] = row
+        else:
+            for yy in range(y0, y1):
+                for xx in range(x0, x1):
+                    self.blend_px(xx, yy, rgba)
+
+    def stroke_rect(self, x: int, y: int, w: int, h: int, t: float, rgba):
+        ti = max(1, int(round(t)))
+        self.fill_rect(x, y, w, ti, rgba)
+        self.fill_rect(x, y + h - ti, w, ti, rgba)
+        self.fill_rect(x, y, ti, h, rgba)
+        self.fill_rect(x + w - ti, y, ti, h, rgba)
+
+    def line(self, x0: float, y0: float, x1: float, y1: float, thickness: float, rgba):
+        r = thickness / 2.0
+        min_x = max(0, int(min(x0, x1) - r - 1))
+        max_x = min(self.w - 1, int(max(x0, x1) + r + 1))
+        min_y = max(0, int(min(y0, y1) - r - 1))
+        max_y = min(self.h - 1, int(max(y0, y1) + r + 1))
+        dx, dy = x1 - x0, y1 - y0
+        len2 = dx * dx + dy * dy
+        for yy in range(min_y, max_y + 1):
+            for xx in range(min_x, max_x + 1):
+                if len2 == 0:
+                    dist2 = (xx - x0) ** 2 + (yy - y0) ** 2
+                else:
+                    t = max(0.0, min(1.0, ((xx - x0) * dx + (yy - y0) * dy) / len2))
+                    px, py = x0 + t * dx, y0 + t * dy
+                    dist2 = (xx - px) ** 2 + (yy - py) ** 2
+                d = dist2 ** 0.5
+                if d <= r + 0.7:
+                    cov = max(0.0, min(1.0, r + 0.7 - d))
+                    self.blend_px(xx, yy, (rgba[0], rgba[1], rgba[2], int(rgba[3] * cov)))
+
+    def ring(self, cx: float, cy: float, radius: float, thickness: float, rgba):
+        r_out = radius + thickness / 2.0
+        r_in = max(0.0, radius - thickness / 2.0)
+        for yy in range(max(0, int(cy - r_out - 2)), min(self.h, int(cy + r_out + 2))):
+            for xx in range(max(0, int(cx - r_out - 2)), min(self.w, int(cx + r_out + 2))):
+                d = ((xx - cx) ** 2 + (yy - cy) ** 2) ** 0.5
+                if r_in - 0.8 <= d <= r_out + 0.8:
+                    cov = min(max(0.0, d - (r_in - 0.8)), max(0.0, (r_out + 0.8) - d), 1.0)
+                    self.blend_px(xx, yy, (rgba[0], rgba[1], rgba[2], int(rgba[3] * cov)))
+
+    def fill_poly(self, pts, rgba):
+        """Scanline-fill a polygon with 2x supersampling for crisp edges."""
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        min_x = max(0, int(min(xs)) - 1)
+        max_x = min(self.w - 1, int(max(xs)) + 1)
+        min_y = max(0, int(min(ys)) - 1)
+        max_y = min(self.h - 1, int(max(ys)) + 1)
+        n = len(pts)
+        for yy in range(min_y, max_y + 1):
+            for xx in range(min_x, max_x + 1):
+                hits = 0
+                for sy in (0.25, 0.75):
+                    py = yy + sy
+                    for sx in (0.25, 0.75):
+                        px = xx + sx
+                        inside = False
+                        j = n - 1
+                        for i in range(n):
+                            xi, yi = pts[i]
+                            xj, yj = pts[j]
+                            if (yi > py) != (yj > py) and px < (xj - xi) * (py - yi) / (yj - yi) + xi:
+                                inside = not inside
+                            j = i
+                        if inside:
+                            hits += 1
+                if hits:
+                    self.blend_px(xx, yy, (rgba[0], rgba[1], rgba[2], (rgba[3] * hits) // 4))
+
+    def to_png(self) -> bytes:
+        raw = bytearray()
+        stride = self.w * 4
+        for y in range(self.h):
+            raw.append(0)
+            i = y * stride
+            raw.extend(self.buf[i:i + stride])
+
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return (
+                struct.pack("!I", len(data))
+                + tag
+                + data
+                + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            )
+
+        ihdr = struct.pack("!IIBBBBB", self.w, self.h, 8, 6, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b"")
+        )
+
+
+def draw_zt_mark(c: Canvas, ox: int, oy: int, s: int, fg=(255, 255, 255, 255)):
+    """Draw ztOS's exact two-triangle logo from ztmetro.c (73.65 x 68.49)."""
+    scale = (s * 0.62) / 73.65
+    dx = ox + (s - 73.65 * scale) / 2.0
+    dy = oy + (s - 68.49 * scale) / 2.0
+    t1 = [(dx + x * scale, dy + y * scale) for x, y in [(46.47, 10.87), (0.0, 18.23), (0.0, 65.35)]]
+    t2 = [(dx + x * scale, dy + y * scale) for x, y in [(73.65, 68.49), (23.23, 61.63), (73.64, 0.0)]]
+    c.fill_poly(t1, fg)
+    c.fill_poly(t2, fg)
+
+
+def build_images(accent: tuple[int, int, int]) -> dict[str, bytes]:
+    """Generate all sharp Metro UI PNG assets tinted with the user's accent."""
+    ac = (*accent, 255)
+    white = (255, 255, 255, 255)
+    surface = (0x12, 0x12, 0x12, 255)
+    border = (0x2E, 0x2E, 0x2E, 255)
+    imgs: dict[str, bytes] = {}
+
+    # Metro list row transparent target + subtle separator
+    row = Canvas(936, 136)
+    row.fill_rect(156, 134, 780, 2, (0x1E, 0x1E, 0x1E, 255))
+    imgs["metro_row.png"] = row.to_png()
+
+    # Standard TWRP flat Metro buttons (zero corner radius)
+    for name, w, h, pad in [
+        ("main_button.png", 504, 288, 12),
+        ("main_button_half_height.png", 504, 192, 12),
+        ("main_button_half_height_full_width.png", 1008, 192, 12),
+        ("tab_3.png", 312, 128, 6),
+        ("tab_4.png", 225, 128, 6),
+    ]:
+        c = Canvas(w, h)
+        c.fill_rect(pad, pad, w - 2 * pad, h - 2 * pad, surface)
+        c.stroke_rect(pad, pad, w - 2 * pad, h - 2 * pad, 2, border)
+        imgs[name] = c.to_png()
+
+    # Checkboxes (sharp Metro squares)
+    cb0 = Canvas(72, 96)
+    cb0.stroke_rect(14, 26, 44, 44, 4, (0xCC, 0xCC, 0xCC, 255))
+    imgs["checkbox_false.png"] = cb0.to_png()
+
+    cb1 = Canvas(72, 96)
+    cb1.fill_rect(14, 26, 44, 44, ac)
+    cb1.line(23, 49, 32, 58, 5.0, white)
+    cb1.line(32, 58, 49, 36, 5.0, white)
+    imgs["checkbox_true.png"] = cb1.to_png()
+
+    # Radio buttons (sharp Metro concentric squares)
+    rb0 = Canvas(72, 96)
+    rb0.stroke_rect(16, 28, 40, 40, 4, (0xCC, 0xCC, 0xCC, 255))
+    imgs["radio_false.png"] = rb0.to_png()
+
+    rb1 = Canvas(72, 96)
+    rb1.stroke_rect(16, 28, 40, 40, 4, ac)
+    rb1.fill_rect(26, 38, 20, 20, ac)
+    imgs["radio_true.png"] = rb1.to_png()
+
+    # SliderValue handle & progress bar
+    hdl = Canvas(72, 108)
+    hdl.fill_rect(22, 20, 28, 68, ac)
+    imgs["handle.png"] = hdl.to_png()
+
+    pe = Canvas(1008, 64)
+    pe.fill_rect(0, 25, 1008, 14, (0x24, 0x24, 0x24, 255))
+    imgs["progress_empty.png"] = pe.to_png()
+
+    pf = Canvas(1008, 64)
+    pf.fill_rect(0, 25, 1008, 14, ac)
+    imgs["progress_fill.png"] = pf.to_png()
+
+    # Swipe-to-confirm slider
+    sl = Canvas(936, 192)
+    sl.fill_rect(0, 40, 936, 112, surface)
+    sl.stroke_rect(0, 40, 936, 112, 2, border)
+    imgs["slider.png"] = sl.to_png()
+
+    su = Canvas(936, 192)
+    su.fill_rect(0, 40, 936, 112, ac)
+    imgs["slider_used.png"] = su.to_png()
+
+    st = Canvas(288, 192)
+    st.fill_rect(0, 40, 140, 112, ac)
+    st.line(54, 74, 82, 96, 5.0, white)
+    st.line(82, 96, 54, 118, 5.0, white)
+    imgs["slider_touch.png"] = st.to_png()
+
+    # Header logo & lock-screen ztOS splash badge
+    lg = Canvas(184, 256)
+    lg.fill_rect(40, 96, 104, 104, ac)
+    draw_zt_mark(lg, 40, 96, 104, white)
+    imgs["logo.png"] = lg.to_png()
+
+    sp = Canvas(280, 280)
+    sp.fill_rect(10, 10, 260, 260, ac)
+    draw_zt_mark(sp, 10, 10, 260, white)
+    imgs["ztos_splash.png"] = sp.to_png()
+
+    # ztOS-matched navbar icons (left=back, center=ztOS mark, right=console >_)
+    nb_back = Canvas(96, 96)
+    nb_back.line(28, 48, 68, 48, 5.0, white)
+    nb_back.line(28, 48, 46, 30, 5.0, white)
+    nb_back.line(28, 48, 46, 66, 5.0, white)
+    imgs["back.png"] = nb_back.to_png()
+
+    nb_home = Canvas(96, 96)
+    draw_zt_mark(nb_home, 8, 8, 80, white)
+    imgs["home.png"] = nb_home.to_png()
+
+    nb_con = Canvas(96, 96)
+    nb_con.line(26, 34, 42, 48, 5.0, white)
+    nb_con.line(42, 48, 26, 62, 5.0, white)
+    nb_con.line(48, 62, 70, 62, 5.0, white)
+    imgs["console.png"] = nb_con.to_png()
+
+    # 8 single-column Metro home tile icons (120x120)
+    def tile(draw_fn) -> bytes:
+        c = Canvas(120, 120, ac)
+        draw_fn(c)
+        return c.to_png()
+
+    def ic_install(c: Canvas):
+        c.line(60, 28, 60, 74, 5.5, white)
+        c.line(42, 58, 60, 76, 5.5, white)
+        c.line(78, 58, 60, 76, 5.5, white)
+        c.line(34, 88, 86, 88, 5.5, white)
+
+    def ic_wipe(c: Canvas):
+        c.stroke_rect(38, 40, 44, 50, 4.5, white)
+        c.line(32, 40, 88, 40, 4.5, white)
+        c.line(50, 31, 70, 31, 4.5, white)
+        c.line(52, 52, 52, 78, 4.0, white)
+        c.line(68, 52, 68, 78, 4.0, white)
+
+    def ic_backup(c: Canvas):
+        c.stroke_rect(34, 34, 52, 52, 4.5, white)
+        c.fill_rect(44, 34, 32, 18, white)
+        c.stroke_rect(44, 62, 32, 24, 3.5, white)
+
+    def ic_restore(c: Canvas):
+        c.ring(60, 60, 25, 5.0, white)
+        c.fill_rect(30, 30, 26, 26, ac)
+        c.line(40, 38, 40, 56, 4.5, white)
+        c.line(40, 56, 56, 56, 4.5, white)
+
+    def ic_mount(c: Canvas):
+        c.stroke_rect(34, 42, 52, 42, 4.5, white)
+        c.line(48, 42, 48, 28, 4.5, white)
+        c.line(72, 42, 72, 28, 4.5, white)
+        c.line(60, 84, 60, 96, 4.5, white)
+
+    def ic_settings(c: Canvas):
+        c.ring(60, 60, 14, 5.0, white)
+        for dx, dy in [(0, -25), (0, 25), (-25, 0), (25, 0), (-18, -18), (18, -18), (-18, 18), (18, 18)]:
+            c.line(60 + dx * 0.72, 60 + dy * 0.72, 60 + dx, 60 + dy, 5.5, white)
+
+    def ic_advanced(c: Canvas):
+        c.stroke_rect(30, 34, 60, 52, 4.5, white)
+        c.line(42, 50, 54, 60, 4.5, white)
+        c.line(54, 60, 42, 70, 4.5, white)
+        c.line(58, 70, 76, 70, 4.5, white)
+
+    def ic_reboot(c: Canvas):
+        c.ring(60, 62, 23, 5.0, white)
+        c.fill_rect(51, 26, 18, 28, ac)
+        c.line(60, 28, 60, 56, 5.5, white)
+
+    imgs["tile_install.png"] = tile(ic_install)
+    imgs["tile_wipe.png"] = tile(ic_wipe)
+    imgs["tile_backup.png"] = tile(ic_backup)
+    imgs["tile_restore.png"] = tile(ic_restore)
+    imgs["tile_mount.png"] = tile(ic_mount)
+    imgs["tile_settings.png"] = tile(ic_settings)
+    imgs["tile_advanced.png"] = tile(ic_advanced)
+    imgs["tile_reboot.png"] = tile(ic_reboot)
+    return imgs
+
+
+def sync(config_path: Path, theme_dir: Path, output_path: Path) -> str:
+    r, g, b = parse_accent(config_path)
+    hex_rgb = f"#{r:02x}{g:02x}{b:02x}"
+    hex_semi = f"#{r:02x}{g:02x}{b:02x}48"
+
+    ui_tmpl = (theme_dir / "ui.xml.in").read_text(encoding="utf-8")
+    ui_xml = ui_tmpl.replace("@ACCENT@", hex_rgb).replace("@ACCENT_SEMI@", hex_semi)
+    portrait_xml = (theme_dir / "portrait.xml").read_bytes()
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_suffix(".zip.tmp")
+
+    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("ui.xml", ui_xml.encode("utf-8"))
+        zf.writestr("portrait.xml", portrait_xml)
+        dynamic_imgs = build_images((r, g, b))
+        static_dir = theme_dir / "images"
+        if static_dir.is_dir():
+            for img in sorted(static_dir.glob("*.png")):
+                if img.name not in dynamic_imgs:
+                    zf.write(img, f"images/{img.name}")
+        for name, data in dynamic_imgs.items():
+            zf.writestr(f"images/{name}", data)
+        fonts_dir = theme_dir / "fonts"
+        if fonts_dir.is_dir():
+            for f in sorted(fonts_dir.glob("*.ttf")):
+                zf.write(f, f"fonts/{f.name}")
+
+    os.replace(tmp_path, output_path)
+    return hex_rgb
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Sync Metro TWRP theme accent from ztOS config.")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--theme-dir", type=Path, default=Path("/usr/local/share/ztos/twrp-theme"))
+    parser.add_argument("--output", type=Path, default=None)
+    args = parser.parse_args()
+
+    cfg = args.config or (resolve_user_home() / ".config/ztmetro/config")
+    outputs = [args.output] if args.output else [
+        Path("/recovery/theme/ui.zip"),
+        Path("/media/0/TWRP/theme/ui.zip"),
+    ]
+    for out in outputs:
+        color = sync(cfg, args.theme_dir, out)
+        print(f"ztos-twrp-theme-sync: {out} updated (accent {color})")
+
+
+if __name__ == "__main__":
+    main()

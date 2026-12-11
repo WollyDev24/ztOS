@@ -373,6 +373,33 @@ static long wd_call_next(void) {
 static bool other_audio;
 static long other_audio_until;
 
+/* Match a JSON string or bare scalar property: "key":"val" or "key":val
+ * (tolerating optional whitespace after ':'). */
+static bool json_val_is(const char *obj, const char *key, const char *val) {
+	char pat[96];
+	snprintf(pat, sizeof(pat), "\"%s\":", key);
+	const char *p = strstr(obj, pat);
+	if (!p) return false;
+	p += strlen(pat);
+	while (*p == ' ' || *p == '\t') p++;
+	if (*p == '"') {
+		p++;
+		size_t n = strlen(val);
+		return strncmp(p, val, n) == 0 && p[n] == '"';
+	}
+	size_t n = strlen(val);
+	return strncmp(p, val, n) == 0 && (p[n] == ',' || p[n] == '}' || p[n] == ' ' || p[n] == '\t' || p[n] == '\n' || p[n] == '\r' || p[n] == 0);
+}
+
+static bool is_passive_stream(const char *obj) {
+	return json_val_is(obj, "node.passive", "true") ||
+	       json_val_is(obj, "node.name", "ztos_sound") ||
+	       json_val_is(obj, "node.name", "ztos_sound.out") ||
+	       json_val_is(obj, "media.name", "ztos_sound") ||
+	       json_val_is(obj, "application.process.binary", "ztos-sounds") ||
+	       json_val_is(obj, "media.role", "event");
+}
+
 /* Which apps have a stream that is playing (or recording) now. */
 static void audio_scan(void) {
 	wd_mic = wd_out = false;
@@ -414,36 +441,39 @@ static void audio_scan(void) {
 			if (next) {
 				*next = 0;
 			}
-			char *pidkey = strstr(obj, "\"application.process.id\":\"");
-			/* Android's stream: its process id is the container's own (1037
-			 * is no process out here), so it is known by name. Missing it held
-			 * a playing Waydroid to cpu0 with the screen off: Spotify starved,
-			 * the music cut in and out every two seconds (2026-10-25). */
-			if (strstr(obj, "\"corked\":false") && strstr(obj, "\"application.name\":\"Waydroid\"")) {
-				waydroid.audio = true;
-				waydroid.audio_until = 0;
-				if (k == 1) {
-					wd_mic = true;
-				} else {
-					wd_out = true;
+			bool uncorked = json_val_is(obj, "corked", "false");
+			bool passive = (k == 0) && is_passive_stream(obj);
+			if (uncorked && !passive) {
+				char *pidkey = strstr(obj, "\"application.process.id\":\"");
+				/* Android's stream: its process id is the container's own (1037
+				 * is no process out here), so it is known by name. Missing it held
+				 * a playing Waydroid to cpu0 with the screen off: Spotify starved,
+				 * the music cut in and out every two seconds (2026-10-25). */
+				if (json_val_is(obj, "application.name", "Waydroid")) {
+					waydroid.audio = true;
+					waydroid.audio_until = 0;
+					if (k == 1) {
+						wd_mic = true;
+					} else {
+						wd_out = true;
+					}
 				}
-			}
-			if (k == 0 && strstr(obj, "\"corked\":false")) {
-				other_audio = true;
-				other_audio_until = 0;
-			}
-			if (strstr(obj, "\"corked\":false") && pidkey) {
-				struct app *a = app_holding(atoi(pidkey + 26));
-				if (a) {
-					a->audio = true;
-					a->audio_until = 0;
+				if (k == 0) {
+					other_audio = true;
+					other_audio_until = 0;
 				}
-			} else if (k == 0 && strstr(obj, "\"corked\":false") &&
-				   strstr(obj, "\"application.name\":\"mpv\"")) {
-				for (int i = 0; i < n_apps; i++) {
-					if (strstr(apps[i].id, "music") || strstr(apps[i].id, "youtube")) {
-						apps[i].audio = true;
-						apps[i].audio_until = 0;
+				if (pidkey) {
+					struct app *a = app_holding(atoi(pidkey + 26));
+					if (a) {
+						a->audio = true;
+						a->audio_until = 0;
+					}
+				} else if (k == 0 && json_val_is(obj, "application.name", "mpv")) {
+					for (int i = 0; i < n_apps; i++) {
+						if (strstr(apps[i].id, "music") || strstr(apps[i].id, "youtube")) {
+							apps[i].audio = true;
+							apps[i].audio_until = 0;
+						}
 					}
 				}
 			}
@@ -640,6 +670,8 @@ bool tickle_run(void) {
 	return changed;
 }
 
+static int bg_wd = -1, rt_wd = -1;
+
 static bool pulse(long now) {
 	downloads_scan(now);
 	if (audio_fd < 0 && audio_retry && now >= audio_retry) {
@@ -664,6 +696,19 @@ static bool pulse(long now) {
 		pulse_next = 0;
 		return false;
 	}
+	/* With the screen off, keep due apps continuously frozen without pulsing. */
+	if (!screen_on) {
+		bool changed = !pulse_paused;
+		for (int i = 0; i < n_apps; i++) {
+			if (due(&apps[i], now) && !apps[i].frozen) {
+				freeze(&apps[i], true);
+				changed = true;
+			}
+		}
+		pulse_paused = true;
+		pulse_next = 0;
+		return changed;
+	}
 	if (now < pulse_next) {
 		return false;
 	}
@@ -685,6 +730,12 @@ int tickle_timeout(void) {
 	if (audio_rescan && (next < 0 || audio_rescan < next)) {
 		next = audio_rescan;
 	}
+	if (other_audio_until > now && (next < 0 || other_audio_until < next)) {
+		next = other_audio_until;
+	}
+	if (waydroid.audio_until > now && (next < 0 || waydroid.audio_until < next)) {
+		next = waydroid.audio_until;
+	}
 	long wd = wd_call_next();
 	if (wd >= 0 && (next < 0 || wd < next)) {
 		next = wd;
@@ -693,7 +744,11 @@ int tickle_timeout(void) {
 		long at = -1;
 		const struct app *a = &apps[i];
 		if (due(a, now)) {
-			at = pulse_next ? pulse_next : now;
+			if (screen_on) {
+				at = pulse_next ? pulse_next : now;
+			} else if (!a->frozen) {
+				at = now;
+			}
 		} else if (!bg_contains(a->id) && mode != TICKLE_NONE && a->cg[0] && a->left_front && !exempt(a, now)) {
 			at = a->left_front + timing[mode].grace;	/* grace ends */
 		} else if (a->audio_until > now) {
@@ -713,11 +768,39 @@ int tickle_pollfds(struct pollfd *fds, int max) {
     return 2;
 }
 
+static bool relevant_bg_event(const struct inotify_event *ev) {
+	if (ev->mask & IN_Q_OVERFLOW) return true;
+	if (ev->len == 0) return true;
+	if (ev->wd == bg_wd) {
+		return strcmp(ev->name, "background-apps") == 0 ||
+		       strcmp(ev->name, "android.conf") == 0 ||
+		       strcmp(ev->name, "background-tickle.conf") == 0;
+	}
+	if (ev->wd == rt_wd) {
+		return strcmp(ev->name, "ztos-demoloop.active") == 0 ||
+		       strcmp(ev->name, "ztos-waydroid-launching") == 0 ||
+		       strcmp(ev->name, "ztos-waydroid-power-state") == 0;
+	}
+	return false;
+}
+
 void tickle_ready(const struct pollfd *fds, int n) {
     if (n > 1 && (fds[1].revents & POLLIN)) {
-        char events[8192];
-        while (read(background_events, events, sizeof(events)) > 0) {}
-        tickle_background_reload();
+        char events[8192] __attribute__((aligned(__alignof__(struct inotify_event))));
+        bool reload = false;
+        ssize_t len;
+        while ((len = read(background_events, events, sizeof(events))) > 0) {
+            for (char *p = events; p < events + len; ) {
+                const struct inotify_event *ev = (const struct inotify_event *)p;
+                if (relevant_bg_event(ev)) {
+                    reload = true;
+                }
+                p += sizeof(*ev) + ev->len;
+            }
+        }
+        if (reload) {
+            tickle_background_reload();
+        }
     }
 	if (n < 1 || audio_fd < 0 || !(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
 		return;
@@ -797,6 +880,7 @@ void tickle_focus(pid_t pid, const char *app_id) {
 void tickle_screen(bool on) {
 	long now = now_ms();
 	screen_on = on;
+	pulse_next = 0;
 	for (int i = 0; i < n_apps; i++) {
 		if (apps[i].pid == front) {
 			apps[i].left_front = on ? 0 : now;
@@ -822,8 +906,9 @@ void tickle_status(FILE *f) {
 		paused += due(&apps[i], now);
 		audio += apps[i].audio || now < apps[i].audio_until;
 	}
-	/* Android's stream counts too: zrn-sleepd sleeps the SoC at tickle_audio=0 */
+	/* Android's stream and non-app streams count too: zrn-sleepd sleeps at tickle_audio=0 */
 	audio += waydroid.audio || now < waydroid.audio_until;
+	audio += other_audio || now < other_audio_until;
 	fprintf(f, "background_apps=%d\nbackground_period_ms=%d\nbackground_burst_ms=%d\nbackground_phase=%s\nbackground_next_ms=%ld\nbackground_cpu=%s\nbackground_waydroid=%d\n",
         bg_count(), background_period, background_burst, background_paused ? "paused" : "running",
         background_next > now ? background_next-now : 0, screen_on ? "inherit" : "0", bg_waydroid());
@@ -839,8 +924,8 @@ void tickle_init(void) {
     background_events = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     bg_path(path, sizeof(path), "");
     if (background_events >= 0) {
-        inotify_add_watch(background_events, path, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE);
-        inotify_add_watch(background_events, background_runtime, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE);
+        bg_wd = inotify_add_watch(background_events, path, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE);
+        rt_wd = inotify_add_watch(background_events, background_runtime, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE);
     }
     tickle_background_reload();
 	thaw_leftovers();

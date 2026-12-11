@@ -325,6 +325,15 @@ else
 fi
 ch update-desktop-database /usr/share/applications
 
+rm -rf "$R/usr/local/share/ztos/twrp-theme"
+cpin "$SRC/os/twrp-theme" "$R/usr/local/share/ztos/twrp-theme"
+install -d "$R/usr/local/share/ztos/twrp-theme/fonts"
+for f in selawk.ttf selawkl.ttf selawksb.ttf; do
+	[ -f "$SRC/os/fonts/selawik/$f" ] && install -Dm644 "$SRC/os/fonts/selawik/$f" "$R/usr/local/share/ztos/twrp-theme/fonts/$f"
+done
+ch /usr/local/bin/ztos-twrp-theme-sync >/dev/null
+ch chown -R 1000:1000 /recovery/theme /media/0/TWRP
+
 step "adding Android (Waydroid and the recipe for its image)"
 W=$R/usr/share/ztos-waydroid
 rm -rf "$W"; install -d "$W"

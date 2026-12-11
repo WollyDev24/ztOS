@@ -1,15 +1,25 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ztOS <ztos@localhost>
 Date: Sun, 6 Dec 2026 12:00:00 +0100
-Subject: [PATCH] Input: s6sy761: retry boot complete, charger mode, and noise filter
+Subject: [PATCH] Input: s6sy761: retry boot complete, charger mode, palm/edge rejection, and MT sync
 
 diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
-index 899c179fb..6bd8aa077 100644
+index 899c179..5d97bd0 100644
 --- a/drivers/input/touchscreen/s6sy761.c
 +++ b/drivers/input/touchscreen/s6sy761.c
-@@ -13,12 +13,17 @@
+@@ -5,6 +5,7 @@
+ // Copyright (c) 2017 Andi Shyti <andi@etezian.org>
+ 
+ #include <linux/unaligned.h>
++#include <linux/bitops.h>
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/input/mt.h>
+@@ -12,13 +13,19 @@
+ #include <linux/interrupt.h>
  #include <linux/irq.h>
  #include <linux/module.h>
++#include <linux/mutex.h>
  #include <linux/pm_runtime.h>
 +#include <linux/power_supply.h>
  #include <linux/regulator/consumer.h>
@@ -25,32 +35,87 @@ index 899c179fb..6bd8aa077 100644
  #define S6SY761_FIRMWARE_INTEGRITY	0x21
  #define S6SY761_PANEL_INFO		0x23
  #define S6SY761_DEVICE_ID		0x52
-@@ -103,6 +108,8 @@ struct s6sy761_data {
+@@ -26,14 +33,26 @@
+ #define S6SY761_READ_ONE_EVENT		0x60
+ #define S6SY761_READ_ALL_EVENT		0x61
+ #define S6SY761_CLEAR_EVENT_STACK	0x62
++#define S6SY761_EDGE_AREA		0xab
++#define S6SY761_DEAD_ZONE		0xac
+ #define S6SY761_APPLICATION_MODE	0xe4
++#define S6SY761_EDGE_DEADZONE		0xe5
+ 
+ /* events */
++#define S6SY761_EVENT_ERR		0x01
+ #define S6SY761_EVENT_INFO		0x02
+ #define S6SY761_EVENT_VENDOR_INFO	0x07
+ 
++/* err */
++#define S6SY761_ERR_QUEUE_FULL		0x01
++#define S6SY761_ERR_ESD			0x02
++
+ /* info */
+ #define S6SY761_INFO_BOOT_COMPLETE	0x00
++#define S6SY761_INFO_WET_MODE		0x01
++
++/* vendor info */
++#define S6SY761_VENDOR_NOISE_STATUS	0x64
+ 
+ /* firmware status */
+ #define S6SY761_FW_OK			0x80
+@@ -52,6 +71,9 @@
+ #define S6SY761_MASK_PALM		BIT(5)
+ #define S6SY761_MASK_WET		BIT(6)
+ #define S6SY761_MASK_PROXIMITY		BIT(7)
++#define S6SY761_DEFAULT_TOUCH_FUNCTIONS	(S6SY761_MASK_TOUCH | \
++					 S6SY761_MASK_PALM | \
++					 S6SY761_MASK_WET)
+ 
+ /* boot status (BS) */
+ #define S6SY761_BS_BOOT_LOADER		0x10
+@@ -103,13 +125,100 @@ struct s6sy761_data {
  	struct regulator_bulk_data regulators[2];
  	struct input_dev *input;
  	struct touchscreen_properties prop;
++	struct mutex lock;
 +	struct notifier_block psy_nb;
 +	struct work_struct charger_work;
  
  	u8 data[S6SY761_EVENT_SIZE * S6SY761_EVENT_COUNT];
  
-@@ -110,6 +117,33 @@ struct s6sy761_data {
++	unsigned long active_slots;
+ 	u16 devid;
  	u8 tx_channel;
++	u8 charger_mode;
++	bool suspended;
  };
  
 +static void s6sy761_charger_work(struct work_struct *work)
 +{
 +	struct s6sy761_data *sdata =
 +		container_of(work, struct s6sy761_data, charger_work);
-+	bool online = power_supply_is_system_supplied() > 0;
-+	u8 mode = online ? S6SY761_CHARGER_MODE_WIRE : S6SY761_CHARGER_MODE_NO;
++	bool online;
++	u8 mode;
 +	int ret;
++
++	mutex_lock(&sdata->lock);
++	if (sdata->suspended)
++		goto out;
++
++	online = power_supply_is_system_supplied() > 0;
++	mode = online ? S6SY761_CHARGER_MODE_WIRE : S6SY761_CHARGER_MODE_NO;
++	if (mode == sdata->charger_mode)
++		goto out;
 +
 +	ret = i2c_smbus_write_byte_data(sdata->client,
 +					S6SY761_SET_CHARGER_MODE, mode);
 +	if (ret < 0)
 +		dev_dbg(&sdata->client->dev,
 +			"failed to set charger mode 0x%02x: %d\n", mode, ret);
++	else
++		sdata->charger_mode = mode;
++
++out:
++	mutex_unlock(&sdata->lock);
 +}
 +
 +static int s6sy761_psy_notifier(struct notifier_block *nb,
@@ -65,65 +130,337 @@ index 899c179fb..6bd8aa077 100644
 +	return NOTIFY_OK;
 +}
 +
++static int s6sy761_configure_ic(struct s6sy761_data *sdata)
++{
++	static const u8 edge_area[2] = { 0x00, 0x50 };
++	static const u8 dead_zone[4] = { 24, 48, 0x08, 0x00 };
++	int ret;
++	u16 func;
++
++	/* Preserve firmware defaults while enabling touch, palm, and wet rejection */
++	ret = i2c_smbus_read_word_data(sdata->client, S6SY761_TOUCH_FUNCTION);
++	func = (ret < 0 ? 0 : (u16)ret) | S6SY761_DEFAULT_TOUCH_FUNCTIONS;
++	ret = i2c_smbus_write_word_data(sdata->client,
++					S6SY761_TOUCH_FUNCTION, func);
++	if (ret)
++		return ret;
++
++	/* Conservative curved-edge grip and dead-zone thresholds */
++	ret = i2c_smbus_write_byte_data(sdata->client,
++					S6SY761_EDGE_DEADZONE, 1);
++	if (ret < 0)
++		dev_dbg(&sdata->client->dev,
++			"failed to enable edge deadzone: %d\n", ret);
++
++	ret = i2c_smbus_write_i2c_block_data(sdata->client, S6SY761_EDGE_AREA,
++					     sizeof(edge_area), edge_area);
++	if (ret < 0)
++		dev_dbg(&sdata->client->dev,
++			"failed to set edge area: %d\n", ret);
++
++	ret = i2c_smbus_write_i2c_block_data(sdata->client, S6SY761_DEAD_ZONE,
++					     sizeof(dead_zone), dead_zone);
++	if (ret < 0)
++		dev_dbg(&sdata->client->dev,
++			"failed to set dead zone: %d\n", ret);
++
++	(void)i2c_smbus_write_byte(sdata->client, S6SY761_CLEAR_EVENT_STACK);
++	sdata->charger_mode = 0;
++
++	return 0;
++}
++
  /*
   * We can't simply use i2c_smbus_read_i2c_block_data because we
   * need to read more than 255 bytes
-@@ -157,6 +191,7 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
+@@ -156,8 +265,6 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
+ 	input_report_abs(sdata->input, ABS_MT_TOUCH_MAJOR, major);
  	input_report_abs(sdata->input, ABS_MT_TOUCH_MINOR, minor);
  	input_report_abs(sdata->input, ABS_MT_PRESSURE, z);
- 
-+	input_mt_sync_frame(sdata->input);
- 	input_sync(sdata->input);
+-
+-	input_sync(sdata->input);
  }
  
-@@ -166,6 +201,7 @@ static void s6sy761_report_release(struct s6sy761_data *sdata,
+ static void s6sy761_report_release(struct s6sy761_data *sdata,
+@@ -165,37 +272,128 @@ static void s6sy761_report_release(struct s6sy761_data *sdata,
+ {
  	input_mt_slot(sdata->input, tid);
  	input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
++}
++
++static void s6sy761_release_all(struct s6sy761_data *sdata)
++{
++	unsigned int limit = min_t(unsigned int, sdata->tx_channel, BITS_PER_LONG);
++	unsigned int tid;
++
++	if (!sdata->active_slots)
++		return;
  
++	for_each_set_bit(tid, &sdata->active_slots, limit) {
++		input_mt_slot(sdata->input, tid);
++		input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
++	}
++	sdata->active_slots = 0;
++
 +	input_mt_sync_frame(sdata->input);
  	input_sync(sdata->input);
  }
  
-@@ -180,6 +216,13 @@ static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
- 	tid = ((event[0] & S6SY761_MASK_TID) >> 2) - 1;
- 	touch_state = (event[0] & S6SY761_MASK_TOUCH_STATE) >> 6;
+-static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
++static bool s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
+ {
+ 	u8 tid;
+ 	u8 touch_state;
++	u8 touch_type;
++	u8 major;
++	u8 z;
  
-+	/* Ignore non-finger (hover/palm/wet) or low-area/low-pressure noise events */
-+	if (touch_state != S6SY761_TS_RELEASE &&
-+	    (((((event[6] & S6SY761_MASK_TOUCH_TYPE) >> 4) |
-+	       ((event[7] & S6SY761_MASK_TOUCH_TYPE) >> 6)) != 0) ||
-+	     event[4] < 3 || (event[6] & S6SY761_MASK_Z) < 4))
-+		return;
+ 	if (unlikely(!(event[0] & S6SY761_MASK_TID)))
+-		return;
++		return false;
+ 
+ 	tid = ((event[0] & S6SY761_MASK_TID) >> 2) - 1;
++	if (unlikely(tid >= sdata->tx_channel || tid >= BITS_PER_LONG))
++		return false;
 +
+ 	touch_state = (event[0] & S6SY761_MASK_TOUCH_STATE) >> 6;
++	touch_type = ((event[6] & S6SY761_MASK_TOUCH_TYPE) >> 4) |
++		     ((event[7] & S6SY761_MASK_TOUCH_TYPE) >> 6);
++	major = event[4];
++	z = event[6] & S6SY761_MASK_Z;
+ 
  	switch (touch_state) {
  
  	case S6SY761_TS_NONE:
-@@ -292,7 +334,7 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+-		break;
++		return false;
+ 	case S6SY761_TS_RELEASE:
++		if (!test_and_clear_bit(tid, &sdata->active_slots))
++			return false;
+ 		s6sy761_report_release(sdata, event, tid);
+-		break;
++		return true;
+ 	case S6SY761_TS_PRESS:
++		if (touch_type != 0 || major < 3 || z < 4)
++			return false;
++		set_bit(tid, &sdata->active_slots);
++		s6sy761_report_coordinates(sdata, event, tid);
++		return true;
+ 	case S6SY761_TS_MOVE:
++		if (!test_bit(tid, &sdata->active_slots))
++			return false;
++		if (touch_type != 0) {
++			clear_bit(tid, &sdata->active_slots);
++			s6sy761_report_release(sdata, event, tid);
++			return true;
++		}
++		if (major == 0 || z == 0)
++			return false;
+ 		s6sy761_report_coordinates(sdata, event, tid);
+-		break;
++		return true;
++	}
++
++	return false;
++}
++
++static bool s6sy761_handle_status(struct s6sy761_data *sdata, u8 *event,
++				  bool *dirty)
++{
++	u8 stype = (event[0] >> 2) & 0xf;
++	u8 sid = event[1];
++
++	if (stype == S6SY761_EVENT_INFO && sid == S6SY761_INFO_BOOT_COMPLETE &&
++	    event[2] == S6SY761_BS_APPLICATION) {
++		dev_warn(&sdata->client->dev,
++			 "ic reset detected, reinitializing\n");
++		s6sy761_release_all(sdata);
++		*dirty = false;
++		if (!s6sy761_configure_ic(sdata)) {
++			i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++			schedule_work(&sdata->charger_work);
++		}
++		return true;
++	}
++
++	if (stype == S6SY761_EVENT_ERR && sid == S6SY761_ERR_QUEUE_FULL) {
++		dev_warn(&sdata->client->dev,
++			 "event queue full, releasing contacts\n");
++		s6sy761_release_all(sdata);
++		*dirty = false;
++		return false;
++	}
++
++	if (stype == S6SY761_EVENT_ERR && sid == S6SY761_ERR_ESD) {
++		dev_warn(&sdata->client->dev,
++			"esd error detected, clearing stack\n");
++		s6sy761_release_all(sdata);
++		*dirty = false;
++		(void)i2c_smbus_write_byte(sdata->client,
++					   S6SY761_CLEAR_EVENT_STACK);
++		return true;
+ 	}
++
++	if (stype == S6SY761_EVENT_INFO && sid == S6SY761_INFO_WET_MODE)
++		dev_dbg(&sdata->client->dev, "wet mode %u\n", event[2]);
++	else if (stype == S6SY761_EVENT_VENDOR_INFO &&
++		 sid == S6SY761_VENDOR_NOISE_STATUS)
++		dev_dbg(&sdata->client->dev, "noise mode %u\n", event[2]);
++
++	return false;
+ }
+ 
+ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
+ {
++	bool dirty = false;
+ 	int i;
+ 
+ 	for (i = 0; i < n_events; i++) {
+@@ -203,21 +401,29 @@ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
+ 		u8 event_id = event[0] & S6SY761_MASK_EID;
+ 
+ 		if (!event[0])
+-			return;
++			break;
+ 
+ 		switch (event_id) {
+ 
+ 		case S6SY761_EVENT_ID_COORDINATE:
+-			s6sy761_handle_coordinates(sdata, event);
++			if (s6sy761_handle_coordinates(sdata, event))
++				dirty = true;
+ 			break;
+ 
+ 		case S6SY761_EVENT_ID_STATUS:
++			if (s6sy761_handle_status(sdata, event, &dirty))
++				return;
+ 			break;
+ 
+ 		default:
+ 			break;
+ 		}
+ 	}
++
++	if (dirty) {
++		input_mt_sync_frame(sdata->input);
++		input_sync(sdata->input);
++	}
+ }
+ 
+ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
+@@ -226,40 +432,58 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
+ 	int ret;
+ 	u8 n_events;
+ 
++	mutex_lock(&sdata->lock);
++	if (sdata->suspended)
++		goto out;
++
+ 	ret = i2c_smbus_read_i2c_block_data(sdata->client,
+ 					    S6SY761_READ_ONE_EVENT,
+ 					    S6SY761_EVENT_SIZE,
+ 					    sdata->data);
+ 	if (ret < 0) {
+ 		dev_err(&sdata->client->dev, "failed to read events\n");
+-		return IRQ_HANDLED;
++		goto out;
+ 	}
+ 
+ 	if (!sdata->data[0])
+-		return IRQ_HANDLED;
++		goto out;
+ 
+ 	n_events = sdata->data[7] & S6SY761_MASK_LEFT_EVENTS;
+-	if (unlikely(n_events > S6SY761_EVENT_COUNT - 1))
+-		return IRQ_HANDLED;
++	if (unlikely(n_events > S6SY761_EVENT_COUNT - 1)) {
++		dev_warn(&sdata->client->dev,
++			 "event buffer overflow (%u), clearing stack\n",
++			 n_events);
++		(void)i2c_smbus_write_byte(sdata->client,
++					   S6SY761_CLEAR_EVENT_STACK);
++		s6sy761_release_all(sdata);
++		goto out;
++	}
+ 
+ 	if (n_events) {
+ 		ret = s6sy761_read_events(sdata, n_events);
+ 		if (ret < 0) {
+ 			dev_err(&sdata->client->dev, "failed to read events\n");
+-			return IRQ_HANDLED;
++			goto out;
+ 		}
+ 	}
+ 
+-	s6sy761_handle_events(sdata, n_events +  1);
++	s6sy761_handle_events(sdata, n_events + 1);
+ 
++out:
++	mutex_unlock(&sdata->lock);
+ 	return IRQ_HANDLED;
+ }
+ 
+ static int s6sy761_input_open(struct input_dev *dev)
+ {
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&sdata->lock);
++	ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	mutex_unlock(&sdata->lock);
+ 
+-	return i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	return ret;
+ }
+ 
+ static void s6sy761_input_close(struct input_dev *dev)
+@@ -267,7 +491,10 @@ static void s6sy761_input_close(struct input_dev *dev)
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
+ 	int ret;
+ 
++	mutex_lock(&sdata->lock);
++	s6sy761_release_all(sdata);
+ 	ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
++	mutex_unlock(&sdata->lock);
+ 	if (ret)
+ 		dev_err(&sdata->client->dev, "failed to turn off sensing\n");
+ }
+@@ -292,30 +519,42 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
  {
  	u8 buffer[S6SY761_EVENT_SIZE];
  	u8 event;
 -	int ret;
 +	int ret, retry;
  
- 	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
- 				    sdata->regulators);
-@@ -302,20 +344,25 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
- 	msleep(140);
+-	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+-				    sdata->regulators);
++	ret = regulator_enable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
+ 	if (ret)
+ 		return ret;
  
- 	/* double check whether the touch is functional */
+-	msleep(140);
++	usleep_range(1000, 2000);
+ 
+-	/* double check whether the touch is functional */
 -	ret = i2c_smbus_read_i2c_block_data(sdata->client,
 -					    S6SY761_READ_ONE_EVENT,
 -					    S6SY761_EVENT_SIZE,
 -					    buffer);
 -	if (ret < 0)
--		return ret;
--
++	ret = regulator_enable(sdata->regulators[S6SY761_REGULATOR_AVDD].consumer);
++	if (ret) {
++		regulator_disable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
+ 		return ret;
++	}
+ 
 -	event = (buffer[0] >> 2) & 0xf;
--
++	msleep(140);
+ 
 -	if ((event != S6SY761_EVENT_INFO &&
 -	     event != S6SY761_EVENT_VENDOR_INFO) ||
 -	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
 -		return -ENODEV;
++	/* double check whether the touch is functional */
 +	for (retry = 0; retry < 10; retry++) {
 +		ret = i2c_smbus_read_i2c_block_data(sdata->client,
 +						    S6SY761_READ_ONE_EVENT,
@@ -146,16 +483,31 @@ index 899c179fb..6bd8aa077 100644
  
  	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
  	if (ret < 0)
-@@ -332,6 +379,8 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
- 	if (ret)
- 		return ret;
+@@ -325,14 +564,7 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 	if (ret != S6SY761_BS_APPLICATION)
+ 		return -ENODEV;
  
-+	(void)i2c_smbus_write_byte(sdata->client, S6SY761_CLEAR_EVENT_STACK);
-+
- 	return 0;
+-	/* enable touch functionality */
+-	ret = i2c_smbus_write_word_data(sdata->client,
+-					S6SY761_TOUCH_FUNCTION,
+-					S6SY761_MASK_TOUCH);
+-	if (ret)
+-		return ret;
+-
+-	return 0;
++	return s6sy761_configure_ic(sdata);
  }
  
-@@ -464,11 +513,23 @@ static int s6sy761_probe(struct i2c_client *client)
+ static int s6sy761_hw_init(struct s6sy761_data *sdata,
+@@ -403,6 +635,7 @@ static int s6sy761_probe(struct i2c_client *client)
+ 
+ 	i2c_set_clientdata(client, sdata);
+ 	sdata->client = client;
++	mutex_init(&sdata->lock);
+ 
+ 	sdata->regulators[S6SY761_REGULATOR_VDD].supply = "vdd";
+ 	sdata->regulators[S6SY761_REGULATOR_AVDD].supply = "avdd";
+@@ -464,11 +697,23 @@ static int s6sy761_probe(struct i2c_client *client)
  
  	pm_runtime_enable(&client->dev);
  
@@ -179,10 +531,38 @@ index 899c179fb..6bd8aa077 100644
  	pm_runtime_disable(&client->dev);
  }
  
-@@ -514,6 +575,8 @@ static int s6sy761_resume(struct device *dev)
+@@ -492,6 +737,12 @@ static int s6sy761_suspend(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 
++	mutex_lock(&sdata->lock);
++	sdata->suspended = true;
++	s6sy761_release_all(sdata);
++	mutex_unlock(&sdata->lock);
++
++	cancel_work_sync(&sdata->charger_work);
+ 	s6sy761_power_off(sdata);
+ 
+ 	return 0;
+@@ -502,7 +753,11 @@ static int s6sy761_resume(struct device *dev)
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 	int err;
+ 
++	mutex_lock(&sdata->lock);
+ 	err = s6sy761_power_on(sdata);
++	if (!err)
++		sdata->suspended = false;
++	mutex_unlock(&sdata->lock);
+ 	if (err)
+ 		return err;
+ 
+@@ -513,7 +768,11 @@ static int s6sy761_resume(struct device *dev)
+ 	if (!input_device_enabled(sdata->input))
  		return 0;
  
++	mutex_lock(&sdata->lock);
  	err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	mutex_unlock(&sdata->lock);
 +	if (!err)
 +		schedule_work(&sdata->charger_work);
  

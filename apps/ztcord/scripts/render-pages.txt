@@ -1,8 +1,0 @@
-# Main pivot and the two tabs.
-page main
-render out/main.png
-tab 1
-render out/main-chats.png
-tab 0
-show channel 401
-render out/chat.png
