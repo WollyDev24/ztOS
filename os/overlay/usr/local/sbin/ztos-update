@@ -16,6 +16,7 @@ LIST=/var/lib/ztos/updates
 LOG=/var/log/ztos-update.log
 mkdir -p "$STATE" /var/lib/ztos
 status() { printf '%s\n' "$*" > "$STATE/status.new" && mv "$STATE/status.new" "$STATE/status"; }
+pending() { LC_ALL=C pacman -Qu 2>> "$LOG" | grep -v ' \[ignored\]$'; }
 
 # a word to everyone's shell (a notification), if they are logged in
 tell() {
@@ -35,7 +36,7 @@ check)
 		status "failed check"
 		exit 1
 	fi
-	pacman -Qu > "$LIST.new" 2>> "$LOG"
+	pending > "$LIST.new"
 	mv "$LIST.new" "$LIST"
 	n=$(grep -c . "$LIST")
 	if [ "$n" -gt 0 ]; then
@@ -60,7 +61,7 @@ apply)
 			;;
 		esac
 	done
-	if [ "$(pacman -Qu 2>/dev/null | grep -c .)" -eq 0 ]; then
+	if [ "$(LC_ALL=C pacman -Qu 2>/dev/null | grep -v ' \[ignored\]$' | grep -c .)" -eq 0 ]; then
 		n=$(grep -c . "$LIST" 2>/dev/null || echo 0)
 		: > "$LIST"
 		status "done $n"
