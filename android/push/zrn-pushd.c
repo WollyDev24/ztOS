@@ -452,7 +452,8 @@ static void identity_load(void)
 static void identity_done(struct child *c, int status, const char *out)
 {
 	identity_running = false;
-	hold_release_soon(5);	/* the helper may have thawed Android to ask */
+	if (status != 3)
+		hold_release_soon(5);	/* the helper may have thawed Android to ask */
 	char aid[24], tok[24];
 	static int failures;
 	if (status || !identity_parse(out, aid, tok)) {
@@ -493,6 +494,11 @@ static void identity_refresh(void)
 {
 	if (identity_running)
 		return;
+	if (access("/sys/fs/cgroup/lxc.payload.waydroid/cgroup.freeze", F_OK) != 0) {
+		if (!identity_known())
+			timer_arm(&identity_timer, 10 * 60 * 1000L);
+		return;
+	}
 	char *argv[] = { "/usr/bin/sudo", "-n", RECOVER, "microg", NULL };
 	if (spawn(argv, NULL, 0, true, identity_done, NULL))
 		identity_running = true;
@@ -1659,7 +1665,8 @@ static void mcs_connect(void)
 	if (mcs.state != MCS_IDLE)
 		return;
 	if (!identity_known()) {
-		identity_refresh();
+		if (!identity_timer.armed)
+			identity_refresh();
 		return;		/* identity_done connects */
 	}
 	gai_req = (struct gaicb){ .ar_name = MCS_HOST, .ar_service = MCS_PORT, .ar_request = &gai_hints };
@@ -1745,8 +1752,10 @@ static void nl_event(struct source *s, uint32_t events)
 		mcs_drop("our address went away", true);
 	} else if (changed) {
 		if (mcs.state == MCS_IDLE) {
-			mcs.backoff = BACKOFF_MIN_MS;
-			mcs_connect_soon(1500);		/* a network came: try it now */
+			if (identity_known()) {
+				mcs.backoff = BACKOFF_MIN_MS;
+				mcs_connect_soon(1500);		/* a network came: try it now */
+			}
 		} else if (mcs.state == MCS_ONLINE) {
 			hb_send();			/* still there? */
 		}
@@ -2339,6 +2348,7 @@ static void sig_event(struct source *s, uint32_t events)
 			exit(0);
 		case SIGHUP:
 			identity_load();
+			timer_stop(&identity_timer);
 			identity_refresh();
 			mcs_drop("asked to reconnect", true);
 			break;
