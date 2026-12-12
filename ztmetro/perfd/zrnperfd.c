@@ -326,6 +326,7 @@ static void prioritise(pid_t pid, int nice, int uclamp) {
 static pid_t shell_pid, front_pid;
 static bool waydroid_front;
 static char front_app[64];		/* its app id, for the IntelligentBoost log */
+static char rest_cg[300];		/* zrn-rest cgroup for Linux background apps */
 
 /* what apps have asked for (policy PID MODE); few, and gone when they are */
 enum policy { POLICY_NORMAL, POLICY_ECO, POLICY_BIG };
@@ -472,7 +473,7 @@ static void cores_allowed(const char *cpus) {
  * touch, the touch boost and the big core never reaching it); the efficiency
  * cores behind; one of them with the screen off when it is kept awake. */
 static void waydroid_cores(const char *front_set) {
-	char path[128], cpus[48];
+	char path[320], cpus[48];
 	int first = cluster_cpus[0][0], last = first;
 	for (int i = 0; cluster_cpus[0][i] >= 0; i++) { last = cluster_cpus[0][i]; }
 	snprintf(path, sizeof(path), "/sys/fs/cgroup/lxc.payload.waydroid/cpuset.cpus");
@@ -487,6 +488,16 @@ static void waydroid_cores(const char *front_set) {
 		else if (screen_on && waydroid_front) snprintf(cpus, sizeof(cpus), "%s", front_set);
 		else snprintf(cpus, sizeof(cpus), "%d-%d", first, last);
 		put(path, cpus);
+	}
+	if (access("/sys/fs/cgroup/lxc.payload.waydroid/cpu.weight", F_OK) == 0) {
+		put("/sys/fs/cgroup/lxc.payload.waydroid/cpu.weight",
+			(screen_on && waydroid_front) ? "1000" : "100");
+	}
+	if (rest_cg[0]) {
+		snprintf(path, sizeof(path), "%s/cpu.weight", rest_cg);
+		if (access(path, F_OK) == 0) {
+			put(path, (screen_on && waydroid_front) ? "50" : "100");
+		}
 	}
 }
 
@@ -1181,12 +1192,13 @@ static void shell_memory_protect(void) {
 	snprintf(scope, sizeof(scope), "/sys/fs/cgroup%s", cg);
 	snprintf(shell, sizeof(shell), "%s/zrn-shell", scope);
 	snprintf(rest, sizeof(rest), "%s/zrn-rest", scope);
+	snprintf(rest_cg, sizeof(rest_cg), "%s", rest);
 	mkdir(shell, 0755);
 	mkdir(rest, 0755);
 	sort_procs(scope, shell, rest);
 	sort_procs(shell, shell, rest);	/* (what the shell started since) */
 	snprintf(path, sizeof(path), "%s/cgroup.subtree_control", scope);
-	put(path, "+memory");
+	put(path, "+memory +cpu");
 	put_low(shell);
 	/* and each cgroup above it, up to (not including) the root */
 	for (char *end = cg + strlen(cg); end > cg; ) {
@@ -1506,7 +1518,7 @@ static int command(char *line, bool persist) {
 		for (char *c = front_app; *c; c++)
 			if (*c == ',' || *c == '\n') *c = '_';	/* a CSV field */
 		bool was_waydroid = waydroid_front;
-		waydroid_front = strncmp(extra, "waydroid.", 9) == 0;
+		waydroid_front = strncmp(extra, "waydroid.", 9) == 0 || strcmp(extra, "Waydroid") == 0;
 		if (pid > 0 && pid != shell_pid) {
 			prioritise(pid, FRONT_NICE, FRONT_UCLAMP);
 		}

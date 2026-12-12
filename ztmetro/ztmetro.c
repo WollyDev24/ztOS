@@ -514,6 +514,7 @@ enum touch_role {
 	ROLE_CLIENT,	/* forwarded to the app under the finger */
 	ROLE_START,	/* tapping or scrolling the Start screen */
 	ROLE_CLOSE,	/* started at the left edge over an app */
+	ROLE_WD_EXIT,	/* started at the bottom edge over fullscreen Waydroid */
 	ROLE_NAV,	/* on the nav bar */
 	ROLE_LOCK,	/* on the lock screen */
 	ROLE_SWITCH,	/* among the app switcher's cards */
@@ -614,7 +615,7 @@ struct zt_server {
 	struct zt_output *output;
 	float scale;
 	bool tablet_mode;	/* config `mode = tablet`: other apps drawn smaller (FOREIGN_ZOOM_TABLET) */
-	int waydroid_at_boot_cfg;	/* config `waydroid_at_boot`: 0 unset (on, but off in tablet mode), 1 on, 2 off */
+	int waydroid_at_boot_cfg;	/* config `waydroid_at_boot`: 0 unset (off), 1 on, 2 off */
 	float foreign_zoom;	/* config `foreign_zoom`: that size, overriding it (0.5..1) */
 	int panel_turn_cfg;	/* config `panel_turn`: 0, 90, 270, or -1 automatic */
 	float size_step;	/* Settings' display size: 0.875, 1 or 1.125 of the automatic scale */
@@ -8968,6 +8969,10 @@ static int net_tick(void *data) {
 	if (!server->screen_on || server->width == 0) {
 		return 0;	/* started again when the screen comes on */
 	}
+	if (server->bars_hidden && !server->locked && !server->shade_open) {
+		wl_event_source_timer_update(server->net_timer, 5000);
+		return 0;	/* quiet Metro shell while Waydroid is fullscreen */
+	}
 	/* the interface in use: Wi-Fi if it is up, else the mobile one */
 	char path[320], name[64] = "rmnet0";
 	if (wifi_bars(server) >= 0) {
@@ -9051,8 +9056,8 @@ static int clock_tick(void *data) {
 	if (!server->screen_on) {
 		return 0;	/* started again when the screen comes on */
 	}
-    tzset(); /* localtime_r does not refresh a changed /etc/localtime itself */
-	if (server->width > 0) {
+	tzset(); /* localtime_r does not refresh a changed /etc/localtime itself */
+	if (server->width > 0 && !(server->bars_hidden && !server->locked && !server->shade_open)) {
 		modem_read(server);
 		draw_status(server);
 		if (server->locked) {
@@ -10754,6 +10759,8 @@ static int app_orient(struct zt_server *server, struct zt_toplevel *toplevel) {
 	return server->orient != 0 && !app_turns(toplevel) ? 0 : server->orient;
 }
 
+static bool waydroid_window(const char *app_id);
+
 static void app_configure(struct zt_server *server, struct zt_toplevel *toplevel) {
 	if (desk_on(server) && desk_configure(server, toplevel)) return;
 	int o = app_orient(server, toplevel);
@@ -10762,14 +10769,22 @@ static void app_configure(struct zt_server *server, struct zt_toplevel *toplevel
 		 * for until it comes forward (show_toplevel asks again then) */
 		return;
 	}
+	bool wd = waydroid_window(toplevel->xdg_toplevel->app_id) && !desk_on(server);
 	double room;
 	int w;
 	if (o == server->orient) {
-		room = toplevel == server->shown ? app_height(server) : area_h(server);
-		w = area_w(server);		/* (the view's apps' area: wider when turned) */
+		if (wd) {
+			bool make_room = server->osk_visible && toplevel == server->shown &&
+				(is_terminal(toplevel) || toplevel->android_runtime);
+			room = view_h(server) - (make_room ? server->osk_h : 0);
+			w = view_w(server);
+		} else {
+			room = toplevel == server->shown ? app_height(server) : area_h(server);
+			w = area_w(server);		/* (the view's apps' area: wider when turned) */
+		}
 	} else {
 		/* upright only, the screen turned: the upright area */
-		room = server->height - STATUS_H - NAV_H;
+		room = wd ? server->height : server->height - STATUS_H - NAV_H;
 		w = server->width;
 	}
 	double zoom = app_zoom(server, toplevel);
@@ -11022,13 +11037,20 @@ static bool waydroid_window(const char *app_id) {
 	return app_id && (!strncmp(app_id, "waydroid.", 9) || !strcmp(app_id, "Waydroid"));
 }
 
+static bool waydroid_fullscreen(struct zt_server *server) {
+	const char *id = server->shown && server->shown->xdg_toplevel ?
+		server->shown->xdg_toplevel->app_id : NULL;
+	return waydroid_window(id) && !server->locked && !desk_on(server);
+}
+
 static void waydroid_visible(const char *runtime_app_id) {
 	const char *runtime = getenv("XDG_RUNTIME_DIR");
-	if (runtime) {
+	if (runtime && runtime_app_id) {
+		const char *name = !strncmp(runtime_app_id, "waydroid.", 9) ? runtime_app_id + 9 : runtime_app_id;
 		char path[512];
 		snprintf(path, sizeof(path), "%s/ztos-waydroid-visible", runtime);
 		FILE *ack = fopen(path, "w");
-		if (ack) { fprintf(ack, "%s\n", runtime_app_id + 9); fclose(ack); }
+		if (ack) { fprintf(ack, "%s\n", name); fclose(ack); }
 	}
 }
 
@@ -11042,7 +11064,9 @@ static bool waydroid_rewaking;	/* waiting for the app in front to come back (way
  * rather than replay an old thaw after Home or screen-off has frozen Android. */
 static void waydroid_power_request(const char *state) {
 	static char last[16];
-	if (!strcmp(state, "active") && strcmp(last, "active")) waydroid_woke_ms = now_ms() | 1;
+	bool was_active = !strcmp(last, "active");
+	bool now_active = !strcmp(state, "active");
+	if (now_active && !was_active) waydroid_woke_ms = now_ms() | 1;
 	snprintf(last, sizeof(last), "%s", state);
 	const char *runtime = getenv("XDG_RUNTIME_DIR");
 	if (!runtime) return;
@@ -11054,6 +11078,16 @@ static void waydroid_power_request(const char *state) {
 		fprintf(out, "%s\n", state);
 		fclose(out);
 		if (rename(temporary, path) != 0) unlink(temporary);
+	}
+	if (now_active || was_active) {
+		snprintf(path, sizeof(path), "%s/ztos-waydroid-last-active", runtime);
+		snprintf(temporary, sizeof(temporary), "%s.new", path);
+		FILE *lf = fopen(temporary, "w");
+		if (lf) {
+			fprintf(lf, "%ld\n", (long)time(NULL));
+			fclose(lf);
+			if (rename(temporary, path) != 0) unlink(temporary);
+		}
 	}
 }
 
@@ -11076,14 +11110,15 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 	waydroid_rewaking = false;
 	const char *runtime_app_id = toplevel && toplevel->xdg_toplevel ?
 		toplevel->xdg_toplevel->app_id : NULL;
+	bool wd = waydroid_window(runtime_app_id);
+	server->bars_hidden = wd && !desk_on(server);
 	bool demoloop = demoloop_active();
-	if (waydroid_window(runtime_app_id)) {
+	if (wd) {
 		/* in front only where it is seen: not under the lock screen or with
 		 * the screen off (screen_set and unlocking wake Android then) */
 		waydroid_power_request(!server->screen_on ? "screen-off" : server->locked ? "idle" : "active");
 		run_detached("ztos-waydroid-power", "sync", NULL, NULL);
-		if (runtime_app_id[8] == '.')
-			waydroid_visible(runtime_app_id);
+		waydroid_visible(runtime_app_id);
 	} else {
 		waydroid_power_request(demoloop ? "active" : "idle");
 		run_detached("ztos-waydroid-power", "sync", NULL, NULL);
@@ -11351,11 +11386,20 @@ static void launch_core(struct zt_server *server, const char *command) {
 		wl_event_source_timer_update(server->launch_timer, server->slow_motion ? 3500 : 900);
 		return;
 	}
-	/* Waydroid's full UI only gets a window while Android's display is on, and
-	 * no window is in front yet to ask for that (ztos-android does it for apps) */
+	/* Waydroid's full UI and apps cold-start via ztos-waydroid-launch so
+	 * the container stays off at boot until launched on demand. */
+	char wd_cmd[300];
 	if (!strcmp(command, "waydroid")) {
 		waydroid_power_request("active");
 		run_detached("ztos-waydroid-power", "sync", NULL, NULL);
+		if (access("/usr/local/bin/ztos-waydroid-launch", X_OK) == 0) {
+			snprintf(wd_cmd, sizeof(wd_cmd), "/usr/local/bin/ztos-waydroid-launch --full-ui");
+			command = wd_cmd;
+		}
+	} else if (!strncmp(command, "waydroid app launch ", 20) &&
+			access("/usr/local/bin/ztos-waydroid-launch", X_OK) == 0) {
+		snprintf(wd_cmd, sizeof(wd_cmd), "/usr/local/bin/ztos-waydroid-launch %s", command + 20);
+		command = wd_cmd;
 	}
 	prepare_loading(server);
 	uint32_t launch_at = now_ms();
@@ -12194,9 +12238,9 @@ static int wd_changed(int fd, uint32_t mask, void *data) {
 	return 0;
 }
 
-/* At the shell's start: the watches, and the state as it is */
+/* At the shell's start: Waydroid stays off unless explicitly enabled (`waydroid_at_boot = on`). */
 static bool wd_at_boot(struct zt_server *server) {
-	return server->waydroid_at_boot_cfg ? server->waydroid_at_boot_cfg == 1 : !server->tablet_mode;
+	return server->waydroid_at_boot_cfg == 1;
 }
 
 static void wd_init(struct zt_server *server) {
@@ -13708,12 +13752,13 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	if (toplevel->xdg_toplevel->base->initial_commit) {
 		/* Every app gets the whole app area, and is told it is maximised so
 		 * it draws no shadows or resize borders. */
-		toplevel->sent_h = area_h(server);
-		toplevel->sent_w = area_w(server);
+		bool wd = waydroid_window(toplevel->xdg_toplevel->app_id) && !desk_on(server);
+		toplevel->sent_h = wd ? view_h(server) : area_h(server);
+		toplevel->sent_w = wd ? view_w(server) : area_w(server);
 		toplevel->conf_orient = app_orient(server, toplevel);
 		if (toplevel->conf_orient != server->orient) {
 			/* (upright only, the screen turned: the upright area) */
-			toplevel->sent_h = server->height - STATUS_H - NAV_H;
+			toplevel->sent_h = wd ? server->height : server->height - STATUS_H - NAV_H;
 			toplevel->sent_w = server->width;
 		}
 		double zoom = app_zoom(server, toplevel);
@@ -16953,7 +16998,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		damage(server);
 		return;
 	}
-	if (!server->shade_open && py <= STATUS_H + 12) {
+	if (!server->shade_open && !server->bars_hidden && py <= STATUS_H + 12) {
 		/* pulling it down, from the status bar on the glass: bring its
 		 * contents up to date once, now */
 		p->role = ROLE_SHADE;
@@ -17005,7 +17050,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		return;
 	}
 
-	if (py >= server->height - NAV_H) {
+	if (!server->bars_hidden && py >= server->height - NAV_H) {
 		if (desk_on(server)) {
 			/* Desktop Mode: the strip of apps, no buttons */
 			desk_strip_touch(server, -1, px);
@@ -17194,7 +17239,12 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		}
 		return;
 	}
-	if (x <= area_x(server) + EDGE) {	/* the apps' area's left edge, in the view */
+	if (waydroid_fullscreen(server)) {
+		if (y >= view_h(server) - EDGE) {
+			p->role = ROLE_WD_EXIT;
+			return;
+		}
+	} else if (x <= area_x(server) + EDGE) {	/* the apps' area's left edge, in the view */
 		p->role = ROLE_CLOSE;
 		return;
 	}
@@ -17957,6 +18007,22 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
                 server->shown->background_hidden = true;
                 show_toplevel(server, NULL);
             } else wlr_xdg_toplevel_send_close(server->shown->xdg_toplevel);
+		}
+		break;
+	case ROLE_WD_EXIT:
+		if (!cancelled && p->y0 - p->y > SWIPE && server->shown) {
+			hap(server, HAP_CLICK, HG_NAV);
+			wlr_log(WLR_INFO, "gesture: exit Waydroid (bottom swipe)");
+			show_toplevel(server, NULL);
+		} else if (!cancelled && !p->moved && server->shown) {
+			double sx, sy;
+			struct wlr_surface *surface = surface_at(server, p->x0, p->y0, &sx, &sy);
+			if (surface) {
+				wlr_seat_touch_notify_down(server->seat, surface, time, p->id, sx, sy);
+				wlr_seat_touch_notify_frame(server->seat);
+				wlr_seat_touch_notify_up(server->seat, time + 10, p->id);
+				wlr_seat_touch_notify_frame(server->seat);
+			}
 		}
 		break;
 	case ROLE_NAV:
@@ -23426,7 +23492,7 @@ static void render_frame(struct zt_server *server) {
 	/* (and what shows through a held bar is still drawn under it) */
 	bool under_held = server->bar_held_diffuse > 0.003f && (bar_turning || server->bar_mix > 0.003f);
 	/* frosted, they have Start and the list drawn under them too */
-	int under_bottom = server->sensorhub_fail_screen || diffuse > 0.0f || under_held ? OUT_H(output) :
+	int under_bottom = server->bars_hidden || server->sensorhub_fail_screen || diffuse > 0.0f || under_held ? OUT_H(output) :
 		OUT_H(output) - (int)floorf(NAV_H * server->scale);
 	/* the lock screen nearly down: only the nav bar's strip, which covers
 	 * the rest, is left. An empty scissor (height below zero) was a GL
