@@ -88,14 +88,15 @@ visudo -cf "$sudoers"
 install -m440 "$sudoers" /etc/sudoers.d/ztos-waydroid
 waydroid upgrade -o
 systemctl daemon-reload
-systemctl enable --now waydroid-container.service ztos-waydroid-network.service ztos-waydroid-idle-halt.timer
+systemctl disable waydroid-container.service 2>/dev/null || true
+systemctl enable --now ztos-waydroid-network.service ztos-waydroid-idle-halt.timer
 systemctl restart ztos-waydroid-network.service
 systemctl --global enable ztos-waydroid-audio-reconnect.service
-systemctl --global enable ztos-waydroid-boot.service
+systemctl --global disable ztos-waydroid-boot.service 2>/dev/null || true
 if [[ -S $ZTOS_RUNTIME_DIR/bus ]]; then
     ztos_as_user systemctl --user daemon-reload
     ztos_as_user systemctl --user start ztos-waydroid-audio-reconnect.service
 fi
 # the last step: ztos-waydroid-images counts the setup done only with this
 printf '%s %s\n' "${1:---strip}" "$(date -u +%Y-%m-%dT%H:%MZ)" > "$backup/ztos-installed"
-echo 'Installed. Waydroid starts at desktop boot; launch apps with ztos-waydroid-launch PACKAGE.'
+echo 'Installed. Waydroid starts on demand; launch apps with ztos-waydroid-launch PACKAGE.'

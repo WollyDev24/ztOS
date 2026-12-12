@@ -39,10 +39,13 @@ push_hold_active() {
 	rm -f "$hold"
 	return 1
 }
+waydroid_running() {
+	[[ -e /sys/fs/cgroup/lxc.payload.waydroid/cgroup.freeze ]]
+}
 runtime=${XDG_RUNTIME_DIR:-$ZTOS_RUNTIME_DIR}
 policy="$runtime/ztos-waydroid-power-state"
 last_active="$runtime/ztos-waydroid-last-active"
-idle_halt_sec=300
+idle_halt_sec=45
 if [[ -r $config ]]; then
 	cfg_halt=$(sed -n 's/^[[:space:]]*idle_halt_sec[[:space:]]*=[[:space:]]*//p' "$config" | tail -n 1)
 	if [[ $cfg_halt =~ ^[0-9]+$ ]]; then idle_halt_sec=$cfg_halt; fi
@@ -55,7 +58,12 @@ case ${1:-} in
             date +%s > "$last_active"
         fi
         ;;
-    sync) [[ -r $policy ]] || exit 0 ;;
+    sync)
+        [[ -r $policy ]] || exit 0
+        if [[ $(cat "$policy" 2>/dev/null) == active ]] || [[ ! -e $last_active ]]; then
+            date +%s > "$last_active"
+        fi
+        ;;
     screen-on) exit 0 ;;
     cleanup)
         (( idle_halt_sec > 0 )) || exit 0
@@ -95,12 +103,14 @@ for ((pass=0; pass<3; pass++)); do
             sudo -n /usr/local/libexec/ztos-waydroid-recover display on
             ;;
         idle)
+            waydroid_running || exit 0
             launch_in_progress && exit 0
             sudo -n /usr/local/libexec/ztos-waydroid-recover display off
             push_hold_active && exit 0
             if ! keep_awake_active; then sudo -n /usr/local/libexec/ztos-waydroid-recover freeze; fi
             ;;
         screen-off)
+            waydroid_running || exit 0
             sudo -n /usr/local/libexec/ztos-waydroid-recover display off
             push_hold_active && exit 0
             if ! keep_awake_active; then sudo -n /usr/local/libexec/ztos-waydroid-recover freeze; fi

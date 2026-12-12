@@ -2,8 +2,8 @@
 Description=Periodic idle Waydroid cleanup
 
 [Timer]
-OnBootSec=5m
-OnUnitActiveSec=1m
+OnBootSec=1m
+OnUnitActiveSec=15s
 
 [Install]
 WantedBy=timers.target

@@ -16,5 +16,5 @@ if [ "${#missing[@]}" -gt 0 ]; then
 	pacman -S --needed --noconfirm "${missing[@]}"
 fi
 
-systemctl enable waydroid-container.service >/dev/null 2>&1 || true
+systemctl disable waydroid-container.service >/dev/null 2>&1 || true
 exec /usr/lib/ztos/ztos-waydroid-images
