@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://ztos.online/sitemap.xml
+Sitemap: https://wollydev24.github.io/ztOS/sitemap.xml
