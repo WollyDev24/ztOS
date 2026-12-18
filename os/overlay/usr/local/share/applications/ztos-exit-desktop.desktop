@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Exit Desktop Mode
+Comment=Stop ztOS Desktop Mode and return to phone mode
+Exec=/usr/local/bin/ztos-desktop stop
+Icon=system-log-out
+Terminal=false
+Categories=System;
+OnlyShowIn=KDE;LXQt;

@@ -1,0 +1,286 @@
+#!/bin/sh
+# ztos-desktop-pkg: install or remove Desktop Mode environments (run as root
+# by ztos-desktop-install@.service / ztos-desktop-remove@.service).
+#
+#   ztos-desktop-pkg install kde|lxqt|ztmetro
+#   ztos-desktop-pkg remove  kde|lxqt|ztmetro
+#   ztos-desktop-pkg sync-hidden
+#
+# Status is written atomically to /run/ztos-desktop/pkg-status for the Desktop app:
+#   idle | downloading ENV | installing ENV K N PKG | removing ENV K N PKG
+#   | done install|remove ENV | failed install|remove ENV REASON
+# Logs go to /var/log/ztos-desktop-install.log.
+set -u
+
+STATE=/run/ztos-desktop
+STATUS_FILE=$STATE/pkg-status
+LOCK_FILE=$STATE/pkg.lock
+LOG=/var/log/ztos-desktop-install.log
+
+mkdir -p "$STATE"
+chmod 755 "$STATE"
+: >> "$LOG"
+chmod 644 "$LOG"
+
+status() {
+	printf '%s\n' "$*" > "$STATUS_FILE.new" && mv "$STATUS_FILE.new" "$STATUS_FILE"
+	chmod 644 "$STATUS_FILE" 2>/dev/null || true
+}
+
+tell() {
+	for ctl in /run/user/*/ztmetro.ctl; do
+		[ -p "$ctl" ] && timeout 2 sh -c 'printf "%s\n" "$2" > "$1"' _ "$ctl" "notify Desktop|$1|$2" >/dev/null 2>&1 || true
+	done
+}
+
+ACTION=${1:-}
+ENV_NAME=${2:-}
+
+case "$ACTION" in
+	install|remove) ;;
+	sync-hidden) ;;
+	*)
+		echo "usage: ztos-desktop-pkg install|remove kde|lxqt|ztmetro | sync-hidden" >&2
+		exit 2
+		;;
+esac
+
+if [ "$ACTION" != "sync-hidden" ]; then
+	case "$ENV_NAME" in
+		kde)
+			# Keep labwc/wlr-randr/wayvnc on removal since lxqt and s8p-mirror.sh use them.
+			PKGS="plasma-desktop plasma-workspace kwin krdp konsole dolphin plasma-nm plasma-pa breeze labwc wlr-randr wayvnc"
+			REMOVE_PKGS="plasma-desktop plasma-workspace kwin krdp konsole dolphin plasma-nm plasma-pa breeze"
+			CHECK_BINS="kwin_wayland plasmashell labwc wayvnc"
+			LABEL="KDE Plasma"
+			;;
+		lxqt)
+			# Keep wayvnc installed on removal because scripts/s8p-mirror.sh uses it.
+			PKGS="labwc lxqt-session lxqt-panel lxqt-wayland-session lxqt-config lxqt-qtplugin lxqt-runner pcmanfm-qt qterminal breeze-icons wlr-randr wayvnc"
+			REMOVE_PKGS="labwc lxqt-session lxqt-panel lxqt-wayland-session lxqt-config lxqt-qtplugin lxqt-runner pcmanfm-qt qterminal"
+			CHECK_BINS="labwc lxqt-panel wayvnc"
+			LABEL="LXQt (Light)"
+			;;
+		ztmetro)
+			PKGS="labwc wlr-randr wayvnc"
+			REMOVE_PKGS=""
+			CHECK_BINS="ztmetro labwc wayvnc"
+			LABEL="ztMETRO Desktop"
+			;;
+		*)
+			echo "usage: ztos-desktop-pkg install|remove kde|lxqt|ztmetro | sync-hidden" >&2
+			exit 2
+			;;
+	esac
+fi
+
+exec 9> "$LOCK_FILE"
+if ! flock -n 9; then
+	echo "ztos-desktop-pkg: already running" >&2
+	exit 1
+fi
+
+HIDE_TAG="# ztos-desktop-hide"
+SYS_APPS=/usr/share/applications
+LOCAL_APPS=/usr/local/share/applications
+
+is_hide_managed() {
+	[ -f "$1" ] || return 1
+	IFS= read -r first_line < "$1" 2>/dev/null || return 1
+	[ "$first_line" = "$HIDE_TAG" ]
+}
+
+sync_hide_nodisplay() {
+	id=$1
+	name=$2
+	exec_cmd=$3
+	src=$SYS_APPS/$id
+	dst=$LOCAL_APPS/$id
+
+	if [ -e "$dst" ] && ! is_hide_managed "$dst"; then
+		return 0
+	fi
+	if [ -f "$src" ]; then
+		tmp=$(mktemp "$LOCAL_APPS/.${id}.XXXXXX") || return 1
+		{
+			printf '%s\n' "$HIDE_TAG"
+			printf '[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nNoDisplay=true\n' "$name" "$exec_cmd"
+		} > "$tmp"
+		chmod 644 "$tmp"
+		mv -f "$tmp" "$dst"
+	elif is_hide_managed "$dst"; then
+		rm -f "$dst"
+	fi
+}
+
+sync_hide_desktop_only() {
+	id=$1
+	src=$SYS_APPS/$id
+	dst=$LOCAL_APPS/$id
+
+	if [ -e "$dst" ] && ! is_hide_managed "$dst"; then
+		return 0
+	fi
+	if [ -f "$src" ]; then
+		tmp=$(mktemp "$LOCAL_APPS/.${id}.XXXXXX") || return 1
+		{
+			printf '%s\n' "$HIDE_TAG"
+			awk '
+				/^\[/ {
+					in_de = ($0 == "[Desktop Entry]")
+					print
+					if (in_de) {
+						print "OnlyShowIn=KDE;LXQt;"
+					}
+					next
+				}
+				in_de && /^(OnlyShowIn|NotShowIn)=/ { next }
+				{ print }
+			' "$src"
+		} > "$tmp"
+		chmod 644 "$tmp"
+		mv -f "$tmp" "$dst"
+	elif is_hide_managed "$dst"; then
+		rm -f "$dst"
+	fi
+}
+
+sync_hidden_apps() {
+	mkdir -p "$LOCAL_APPS"
+	sync_hide_nodisplay "kdesystemsettings.desktop" "KDE System Settings" "systemsettings"
+	for id in \
+		org.kde.dolphin.desktop \
+		org.kde.konsole.desktop \
+		pcmanfm-qt.desktop \
+		qterminal.desktop \
+		qterminal-drop.desktop \
+		lstopo.desktop \
+		assistant.desktop \
+		designer.desktop \
+		linguist.desktop \
+		qdbusviewer.desktop
+	do
+		sync_hide_desktop_only "$id"
+	done
+	update-desktop-database "$LOCAL_APPS" >/dev/null 2>&1 || true
+	touch "$LOCAL_APPS" 2>/dev/null || true
+}
+
+if [ "$ACTION" = "sync-hidden" ]; then
+	sync_hidden_apps
+	exit 0
+fi
+
+run_pacman() {
+	phase=$1
+	shift
+	rcf=$(mktemp "$STATE/rc.XXXXXX")
+	fifo=$(mktemp -u "$STATE/fifo.XXXXXX")
+	mkfifo "$fifo"
+	(
+		LC_ALL=C "$@" > "$fifo" 2>&1
+		echo $? > "$rcf"
+	) &
+	pid=$!
+	k=0
+	total=0
+	tee -a "$LOG" < "$fifo" | while IFS= read -r line; do
+		case "$line" in
+			"Packages ("*") "*)
+				total=$(printf '%s' "$line" | sed -n 's/^Packages (\([0-9]*\)).*/\1/p')
+				k=0
+				;;
+			*"("*/*")"*" installing "*|*"("*/*")"*" upgrading "*|*"("*/*")"*" removing "*)
+				k=$(printf '%s' "$line" | sed -n 's/^ *( *\([0-9]*\)\/\([0-9]*\)).*/\1/p')
+				total=$(printf '%s' "$line" | sed -n 's/^ *( *\([0-9]*\)\/\([0-9]*\)).*/\2/p')
+				name=$(printf '%s' "$line" | sed -n 's/.*\(installing\|upgrading\|removing\) \([^ .]*\).*/\2/p')
+				[ -n "$k" ] && [ -n "$total" ] && status "$phase $ENV_NAME $k $total ${name:-pkg}"
+				;;
+			"installing "*|"upgrading "*|"removing "*)
+				k=$((k + 1))
+				name=$(printf '%s' "$line" | sed -n 's/^\(installing\|upgrading\|removing\) \([^ .]*\).*/\2/p')
+				t=${total:-0}
+				[ "$t" -lt "$k" ] && t=$k
+				status "$phase $ENV_NAME $k $t ${name:-pkg}"
+				;;
+		esac
+	done
+	wait "$pid" 2>/dev/null || true
+	rc=$(cat "$rcf" 2>/dev/null || echo 1)
+	rm -f "$fifo" "$rcf"
+	return "$rc"
+}
+
+verify_bins() {
+	for b in $CHECK_BINS; do
+		if ! command -v "$b" >/dev/null 2>&1; then
+			return 1
+		fi
+	done
+	return 0
+}
+
+echo "== $ACTION $ENV_NAME ($(date '+%F %T')) ==" >> "$LOG"
+
+if [ "$ACTION" = "install" ]; then
+	status "downloading $ENV_NAME"
+	# Sync package databases if network is reachable, then install needed packages.
+	# shellcheck disable=SC2086
+	if ! run_pacman installing pacman -S --needed --noconfirm $PKGS; then
+		echo "== retrying with pacman -Syu ($ENV_NAME) ==" >> "$LOG"
+		status "downloading $ENV_NAME"
+		# shellcheck disable=SC2086
+		if ! run_pacman installing pacman -Syu --needed --noconfirm $PKGS; then
+			status "failed install $ENV_NAME pacman"
+			tell "$LABEL install failed" "See /var/log/ztos-desktop-install.log."
+			exit 1
+		fi
+	fi
+
+	if ! verify_bins; then
+		echo "ztos-desktop-pkg: missing required binaries after install ($CHECK_BINS)" >> "$LOG"
+		status "failed install $ENV_NAME missing-binary"
+		tell "$LABEL install failed" "Required binaries were not found after install."
+		exit 1
+	fi
+
+	sync_hidden_apps
+	status "done install $ENV_NAME"
+	tell "$LABEL installed" "Ready for Desktop Mode over USB-C."
+	exit 0
+fi
+
+# remove
+installed=""
+for pkg in $REMOVE_PKGS; do
+	if pacman -Qq "$pkg" >/dev/null 2>&1; then
+		installed="$installed $pkg"
+	fi
+done
+
+if [ -z "$installed" ]; then
+	sync_hidden_apps
+	status "done remove $ENV_NAME"
+	exit 0
+fi
+
+status "removing $ENV_NAME 0 1 $ENV_NAME"
+# shellcheck disable=SC2086
+if ! run_pacman removing pacman -Rns --noconfirm $installed; then
+	echo "== -Rns failed, retrying with -Rs ($ENV_NAME) ==" >> "$LOG"
+	# shellcheck disable=SC2086
+	if ! run_pacman removing pacman -Rs --noconfirm $installed; then
+		echo "== -Rs failed, retrying with -R ($ENV_NAME) ==" >> "$LOG"
+		# shellcheck disable=SC2086
+		if ! run_pacman removing pacman -R --noconfirm $installed; then
+			status "failed remove $ENV_NAME pacman"
+			tell "$LABEL removal failed" "See /var/log/ztos-desktop-install.log."
+			exit 1
+		fi
+	fi
+fi
+
+sync_hidden_apps
+status "done remove $ENV_NAME"
+tell "$LABEL removed" "Packages removed from ztOS."
+exit 0

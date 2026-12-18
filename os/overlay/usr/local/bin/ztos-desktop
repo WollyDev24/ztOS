@@ -1,0 +1,1751 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""ztos-desktop: manage isolated virtual desktop sessions (KDE Plasma / LXQt) on ztOS."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import resource
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEFAULTS = {
+    "default_env": "kde",
+    "width": "1280",
+    "height": "720",
+    "scale": "1.0",
+    "fps": "60",
+    "gpu_accel": "on",
+    "low_ram": "on",
+    "xwayland": "off",
+    "perf_boost": "on",
+    "kde_transport": "vnc",
+    "rdp_codec": "h264",
+    "rdp_quality": "60",
+    "keep_awake": "off",
+    "rdp_port": "3389",
+    "vnc_port": "5901",
+    "rdp_user": os.environ.get("USER") or "ztos",
+    "rdp_password": os.environ.get("USER") or "ztos",
+}
+
+PKG_STATUS_PATH = Path("/run/ztos-desktop/pkg-status")
+PERFD_CTL_PATH = Path("/run/zrnperfd.ctl")
+PERFD_STATUS_PATH = Path("/run/zrnperfd.status")
+ENV_BINS = {
+    "kde_core": ("kwin_wayland", "plasmashell"),
+    "kde_vnc": ("labwc", "wayvnc"),
+    "kde_rdp": ("krdpserver",),
+    "lxqt": ("labwc", "lxqt-panel", "wayvnc"),
+    "ztmetro": ("ztmetro", "labwc", "wayvnc"),
+}
+
+UNUSED_KDED6_MODULES = (
+    "appmenu",
+    "audioshortcutsservice",
+    "baloosearchmodule",
+    "desktopnotifier",
+    "device_automounter",
+    "devicenotifications",
+    "donationmessage",
+    "filenamesearchmodule",
+    "freespacenotifier",
+    "geotimezoned",
+    "kded_accounts",
+    "ktimezoned",
+    "lookandfeelautoswitcher",
+    "mprisservice",
+    "oom_notifier",
+    "plasma_accentcolor_service",
+    "plasma_session_shortcuts",
+    "remotenotifier",
+    "screenreader",
+    "smbwatcher",
+    "soliduiserver",
+    "trashdirnotify",
+    "wpad_detector",
+)
+
+UNUSED_KRUNNER_PLUGINS = (
+    "baloosearch",
+    "krunner_appstream",
+    "krunner_bookmarksrunner",
+    "krunner_powerdevil",
+    "krunner_recentdocuments",
+    "krunner_sessions",
+    "krunner_webshortcuts",
+    "helprunner",
+    "locations",
+    "krunner_kill",
+    "krunner_kwin",
+    "krunner_plasma-desktop",
+    "krunner_placesrunner",
+    "krunner_keys",
+)
+
+UNUSED_KWIN_PLUGINS = (
+    "blurEnabled",
+    "contrastEnabled",
+    "kwin4_effect_translucencyEnabled",
+    "kwin4_effect_fadingpopupsEnabled",
+    "kwin4_effect_fadeEnabled",
+    "kwin4_effect_maximizeEnabled",
+    "kwin4_effect_morphingpopupsEnabled",
+    "kwin4_effect_dialogparentEnabled",
+    "kwin4_effect_dimscreenEnabled",
+    "kwin4_effect_eyeonscreenEnabled",
+    "kwin4_effect_fadedesktopEnabled",
+    "kwin4_effect_frozenappEnabled",
+    "kwin4_effect_fullscreenEnabled",
+    "kwin4_effect_loginEnabled",
+    "kwin4_effect_logoutEnabled",
+    "kwin4_effect_scaleEnabled",
+    "kwin4_effect_sessionquitEnabled",
+    "kwin4_effect_squashEnabled",
+    "kwin4_effect_windowapertureEnabled",
+    "slidingpopupsEnabled",
+    "highlightwindowEnabled",
+    "slideEnabled",
+    "wobblywindowsEnabled",
+    "magiclampEnabled",
+    "diminactiveEnabled",
+    "overviewEnabled",
+    "windowviewEnabled",
+    "tileseditorEnabled",
+    "zoomEnabled",
+    "sheetEnabled",
+    "fallapartEnabled",
+    "snaphelperEnabled",
+    "screenedgeEnabled",
+    "desktopchangeosdEnabled",
+    "synchronizeskipswitcherEnabled",
+    "videowallEnabled",
+)
+
+BLOAT_TRAY_APPLETS = {
+    "org.kde.plasma.clipboard",
+    "org.kde.plasma.devicenotifier",
+    "org.kde.plasma.mediacontroller",
+    "org.kde.plasma.dwellclicker",
+    "org.kde.plasma.battery",
+    "org.kde.plasma.brightness",
+    "org.kde.plasma.cameraindicator",
+    "org.kde.plasma.notifications",
+    "org.kde.plasma.manage-inputmethod",
+    "org.kde.plasma.keyboardlayout",
+}
+
+
+def xdg_config_home() -> Path:
+    val = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(val) if val else Path.home() / ".config"
+
+
+def xdg_data_home() -> Path:
+    val = os.environ.get("XDG_DATA_HOME", "").strip()
+    return Path(val) if val else Path.home() / ".local" / "share"
+
+
+def xdg_state_home() -> Path:
+    val = os.environ.get("XDG_STATE_HOME", "").strip()
+    return Path(val) if val else Path.home() / ".local" / "state"
+
+
+def xdg_runtime_dir() -> Path:
+    val = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    return Path(val) if val else Path(f"/run/user/{os.getuid()}")
+
+
+def config_path() -> Path:
+    return xdg_config_home() / "ztos-desktop" / "config"
+
+
+def runtime_dir() -> Path:
+    return xdg_runtime_dir() / "ztos-desktop"
+
+
+def state_path() -> Path:
+    return runtime_dir() / "state.json"
+
+
+def lock_path() -> Path:
+    return runtime_dir() / "lock"
+
+
+def log_path() -> Path:
+    return xdg_state_home() / "ztos-desktop.log"
+
+
+@contextlib.contextmanager
+def session_lock():
+    rdir = runtime_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    lp = lock_path()
+    with open(lp, "w", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def load_config() -> dict[str, str]:
+    cfg = dict(DEFAULTS)
+    path = config_path()
+    if path.is_file():
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k in cfg:
+                cfg[k] = v
+    return cfg
+
+
+def validate_kv(key: str, value: str) -> str:
+    if key not in DEFAULTS:
+        raise ValueError(f"unknown config key: {key}")
+    v = value.strip()
+    if key == "default_env":
+        if v not in ("kde", "lxqt", "ztmetro"):
+            raise ValueError("default_env must be kde, lxqt, or ztmetro")
+        return v
+    if key in ("width", "height"):
+        n = int(v)
+        lo, hi = (640, 3840) if key == "width" else (480, 2160)
+        if not (lo <= n <= hi):
+            raise ValueError(f"{key} must be between {lo} and {hi}")
+        return str(n)
+    if key == "scale":
+        f = float(v)
+        if not (0.5 <= f <= 3.0):
+            raise ValueError("scale must be between 0.5 and 3.0")
+        return f"{f:.2f}".rstrip("0").rstrip(".") if "." in f"{f:.2f}" else str(f)
+    if key == "fps":
+        n = int(v)
+        if not (15 <= n <= 120):
+            raise ValueError("fps must be between 15 and 120")
+        return str(n)
+    if key == "kde_transport":
+        if v not in ("vnc", "rdp"):
+            raise ValueError("kde_transport must be vnc or rdp")
+        return v
+    if key == "rdp_codec":
+        if v not in ("progressive", "h264"):
+            raise ValueError("rdp_codec must be progressive or h264")
+        return v
+    if key == "rdp_quality":
+        n = int(v)
+        if not (20 <= n <= 100):
+            raise ValueError("rdp_quality must be between 20 and 100")
+        return str(n)
+    if key in ("gpu_accel", "low_ram", "xwayland", "perf_boost", "keep_awake"):
+        if v.lower() in ("on", "true", "1", "yes"):
+            return "on"
+        if v.lower() in ("off", "false", "0", "no"):
+            return "off"
+        raise ValueError(f"{key} must be on or off")
+    if key in ("rdp_port", "vnc_port"):
+        n = int(v)
+        if not (1024 <= n <= 65535):
+            raise ValueError(f"{key} must be between 1024 and 65535")
+        return str(n)
+    if key in ("rdp_user", "rdp_password"):
+        if not v or any(c in v for c in ("\n", "\r", "\0")):
+            raise ValueError(f"invalid {key}")
+        return v
+    return v
+
+
+def save_config(cfg: dict[str, str]) -> None:
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# ztOS Desktop Mode configuration"]
+    for k in DEFAULTS:
+        lines.append(f"{k} = {cfg.get(k, DEFAULTS[k])}")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def env_installed(env_name: str, transport: str | None = None) -> bool:
+    if env_name == "kde":
+        core_ok = all(shutil.which(b) is not None for b in ENV_BINS["kde_core"])
+        if not core_ok:
+            return False
+        if transport == "vnc":
+            return all(shutil.which(b) is not None for b in ENV_BINS["kde_vnc"])
+        if transport == "rdp":
+            return all(shutil.which(b) is not None for b in ENV_BINS["kde_rdp"])
+        return (
+            all(shutil.which(b) is not None for b in ENV_BINS["kde_vnc"])
+            or all(shutil.which(b) is not None for b in ENV_BINS["kde_rdp"])
+        )
+    bins = ENV_BINS.get(env_name, ())
+    return bool(bins) and all(shutil.which(b) is not None for b in bins)
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.exists():
+        try:
+            raw = stat_file.read_text(encoding="utf-8", errors="replace")
+            rp = raw.rfind(")")
+            if rp != -1 and len(raw) > rp + 2 and raw[rp + 2] == "Z":
+                return False
+        except OSError:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def pids_for_all_desktop_sessions() -> list[int]:
+    """Find any user-owned processes belonging to ztOS Desktop sessions (including orphans)."""
+    found: set[int] = set()
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    env_marker = b"ZTOS_DESKTOP_SESSION_ID="
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == my_pid:
+            continue
+        try:
+            if entry.stat().st_uid != my_uid:
+                continue
+            raw_env = (entry / "environ").read_bytes()
+            if env_marker in raw_env:
+                found.add(pid)
+                continue
+            raw_cmd = (entry / "cmdline").read_bytes()
+            if b"wayland-ztos-desktop" in raw_cmd and b"kwin_wayland" in raw_cmd:
+                found.add(pid)
+            elif b"ztos-desktop/krdp.crt" in raw_cmd and b"krdpserver" in raw_cmd:
+                found.add(pid)
+            elif b"ztos-desktop/labwc" in raw_cmd and b"labwc" in raw_cmd:
+                found.add(pid)
+        except OSError:
+            continue
+    return sorted(found)
+
+
+def read_session_state() -> dict | None:
+    sp = state_path()
+    if not sp.is_file():
+        return None
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        sp.unlink(missing_ok=True)
+        return None
+    pid = int(data.get("pid", 0) or 0)
+    if not pid_alive(pid):
+        sp.unlink(missing_ok=True)
+        return None
+    return data
+
+
+def read_pkg_status() -> dict[str, str]:
+    raw = "idle"
+    if PKG_STATUS_PATH.is_file():
+        try:
+            raw = PKG_STATUS_PATH.read_text(encoding="utf-8", errors="replace").strip() or "idle"
+        except OSError:
+            raw = "idle"
+    parts = raw.split()
+    state = parts[0] if parts else "idle"
+    out = {"raw": raw, "state": state, "env": "", "k": "0", "total": "0", "detail": ""}
+    if state in ("downloading",) and len(parts) >= 2:
+        out["env"] = parts[1]
+    elif state in ("installing", "removing") and len(parts) >= 4:
+        out["env"] = parts[1]
+        out["k"] = parts[2]
+        out["total"] = parts[3]
+        out["detail"] = " ".join(parts[4:]) if len(parts) > 4 else ""
+    elif state in ("done", "failed") and len(parts) >= 3:
+        out["detail"] = parts[1]
+        out["env"] = parts[2]
+        if len(parts) > 3:
+            out["reason"] = " ".join(parts[3:])
+    return out
+
+
+def read_perfd_status() -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not PERFD_STATUS_PATH.is_file():
+        return out
+    try:
+        for line in PERFD_STATUS_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def write_perfd(cmd: str) -> None:
+    if not PERFD_CTL_PATH.exists():
+        return
+    try:
+        fd = os.open(str(PERFD_CTL_PATH), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, (cmd.rstrip("\n") + "\n").encode())
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def panel_is_off() -> bool:
+    base = Path("/sys/class/backlight")
+    if not base.is_dir():
+        return False
+    for entry in base.iterdir():
+        try:
+            bp = entry / "bl_power"
+            if bp.is_file() and int(bp.read_text().strip()) != 0:
+                return True
+            br = entry / "brightness"
+            if br.is_file() and int(br.read_text().strip()) == 0:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def restore_perfd(prev_profile: str | None, prev_deepsleep: str | None,
+                  prev_screen: str | None = None) -> None:
+    cmds = []
+    if prev_profile in ("powersave", "balanced", "performance"):
+        cmds.append(f"profile {prev_profile}")
+    if prev_deepsleep in ("on", "off"):
+        cmds.append(f"deepsleep {prev_deepsleep}")
+    if prev_screen == "off" or panel_is_off():
+        cmds.append("screen off")
+    if cmds:
+        write_perfd("\n".join(cmds))
+
+
+def cleanup_sockets() -> None:
+    rt = xdg_runtime_dir()
+    for p in rt.glob("wayland-ztos-desktop*"):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def rotate_log() -> Path:
+    lp = log_path()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    p2 = lp.with_name(lp.name + ".2")
+    p1 = lp.with_name(lp.name + ".1")
+    if p1.exists():
+        shutil.move(str(p1), str(p2))
+    if lp.exists():
+        shutil.move(str(lp), str(p1))
+    return lp
+
+
+def tail_log(n: int = 25) -> str:
+    lp = log_path()
+    if not lp.is_file():
+        return ""
+    lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-n:])
+
+
+def notify_ztmetro(cmd: str) -> None:
+    ctl = xdg_runtime_dir() / "ztmetro.ctl"
+    if not ctl.exists():
+        return
+    try:
+        fd = os.open(str(ctl), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, (cmd.rstrip("\n") + "\n").encode())
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _ini_set(path: Path, group: str, key: str, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
+    header = f"[{group}]"
+    out: list[str] = []
+    in_group = False
+    found_group = False
+    wrote_key = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_group and not wrote_key:
+                out.append(f"{key}={value}")
+                wrote_key = True
+            in_group = stripped == header
+            if in_group:
+                found_group = True
+            out.append(line)
+            continue
+        if in_group and "=" in line and not stripped.startswith(("#", ";")):
+            cur_k = line.split("=", 1)[0].strip()
+            if cur_k == key:
+                if not wrote_key:
+                    out.append(f"{key}={value}")
+                    wrote_key = True
+                continue
+        out.append(line)
+    if not found_group:
+        if out and out[-1] != "":
+            out.append("")
+        out.append(header)
+        out.append(f"{key}={value}")
+    elif in_group and not wrote_key:
+        out.append(f"{key}={value}")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _kcfg_set(kwrite: str | None, file_name: str, group: str, key: str, value: str) -> None:
+    if kwrite:
+        res = subprocess.run(
+            [kwrite, "--file", file_name, "--group", group, "--key", key, value],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0:
+            return
+    _ini_set(xdg_config_home() / file_name, group, key, value)
+
+
+def _plasma_sections(text: str) -> list[tuple[str, list[str]]]:
+    sections: list[tuple[str, list[str]]] = []
+    cur_header = ""
+    cur_lines: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if cur_header or cur_lines:
+                sections.append((cur_header, cur_lines))
+            cur_header = s
+            cur_lines = []
+        else:
+            cur_lines.append(line)
+    if cur_header or cur_lines:
+        sections.append((cur_header, cur_lines))
+    return sections
+
+
+def _section_get(lines: list[str], key: str) -> str | None:
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith(("#", ";")) or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() == key:
+            return v.strip()
+    return None
+
+
+def _section_set(lines: list[str], key: str, value: str) -> list[str]:
+    out: list[str] = []
+    wrote = False
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith(("#", ";")) and "=" in line:
+            k = line.split("=", 1)[0].strip()
+            if k == key:
+                if not wrote:
+                    out.append(f"{key}={value}")
+                    wrote = True
+                continue
+        out.append(line)
+    if not wrote:
+        insert_at = len(out)
+        while insert_at > 0 and out[insert_at - 1] == "":
+            insert_at -= 1
+        out.insert(insert_at, f"{key}={value}")
+    return out
+
+
+def trim_plasma_applets(path: Path) -> None:
+    if not path.is_file():
+        return
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    sections = _plasma_sections(raw_text)
+
+    tray_prefixes: set[str] = set()
+    icontask_cfg_headers: set[str] = set()
+    folder_general_headers: set[str] = set()
+    panel_applets: list[tuple[str, str, str]] = []
+
+    for header, lines in sections:
+        if not header:
+            continue
+        plugin = _section_get(lines, "plugin")
+        if header.count("[") == 2 and header.startswith("[Containments]["):
+            if plugin == "org.kde.plasma.folder":
+                folder_general_headers.add(f"{header}[General]")
+        elif header.count("[") == 4 and header.startswith("[Containments][") and "][Applets][" in header:
+            cont_hdr = header.split("][Applets][", 1)[0] + "]"
+            app_id = header.rsplit("[", 1)[1].rstrip("]")
+            panel_applets.append((header, cont_hdr, app_id))
+            if plugin == "org.kde.plasma.systemtray":
+                tray_prefixes.add(header)
+            elif plugin == "org.kde.plasma.icontasks":
+                icontask_cfg_headers.add(f"{header}[Configuration][General]")
+
+    drop_prefixes: set[str] = set()
+    drop_panel_ids: dict[str, set[str]] = {}
+    for header, cont_hdr, app_id in panel_applets:
+        lines = dict(sections).get(header, [])
+        if _section_get(lines, "plugin") == "org.kde.plasma.pager":
+            drop_prefixes.add(header)
+            drop_panel_ids.setdefault(cont_hdr, set()).add(app_id)
+
+    for header, lines in sections:
+        for tp in tray_prefixes:
+            if header.startswith(f"{tp}[Applets][") and header.count("[") == 6:
+                if _section_get(lines, "plugin") in BLOAT_TRAY_APPLETS:
+                    drop_prefixes.add(header)
+
+    tray_general_headers = {f"{tp}[General]" for tp in tray_prefixes}
+    cont_general_map = {f"{cont_hdr}[General]": ids for cont_hdr, ids in drop_panel_ids.items()}
+    seen_folder_general: set[str] = set()
+
+    new_sections: list[tuple[str, list[str]]] = []
+    for header, lines in sections:
+        if header and any(header == dp or header.startswith(f"{dp}[") for dp in drop_prefixes):
+            continue
+        cur = list(lines)
+        if header in tray_general_headers:
+            extra = _section_get(cur, "extraItems")
+            if extra is not None:
+                kept = [x.strip() for x in extra.split(",") if x.strip() and x.strip() not in BLOAT_TRAY_APPLETS]
+                cur = _section_set(cur, "extraItems", ",".join(kept))
+        if header in cont_general_map:
+            order = _section_get(cur, "AppletOrder")
+            if order is not None:
+                drop_ids = cont_general_map[header]
+                kept = [x.strip() for x in order.split(";") if x.strip() and x.strip() not in drop_ids]
+                cur = _section_set(cur, "AppletOrder", ";".join(kept))
+        if header in icontask_cfg_headers:
+            launchers = _section_get(cur, "launchers")
+            if launchers is not None:
+                kept = [x.strip() for x in launchers.split(",") if x.strip() and x.strip() != "applications:org.kde.discover.desktop"]
+                cur = _section_set(cur, "launchers", ",".join(kept))
+        if header in folder_general_headers:
+            seen_folder_general.add(header)
+            cur = _section_set(cur, "previews", "false")
+        new_sections.append((header, cur))
+
+    for fg in sorted(folder_general_headers - seen_folder_general):
+        new_sections.append((fg, ["previews=false", ""]))
+
+    out_lines: list[str] = []
+    for header, lines in new_sections:
+        if header:
+            out_lines.append(header)
+        out_lines.extend(lines)
+    new_text = "\n".join(out_lines).rstrip("\n") + "\n"
+    if new_text != raw_text:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(new_text, encoding="utf-8")
+        tmp.replace(path)
+
+
+def apply_kde_tuning(low_ram: bool) -> None:
+    kwrite = shutil.which("kwriteconfig6")
+    # Always disable screen lock, Baloo indexer, and session restore in virtual desktop mode
+    _kcfg_set(kwrite, "kscreenlockerrc", "Daemon", "Autolock", "false")
+    _kcfg_set(kwrite, "kscreenlockerrc", "Daemon", "LockOnResume", "false")
+    _kcfg_set(kwrite, "baloofilerc", "Basic Settings", "Indexing-Enabled", "false")
+    _kcfg_set(kwrite, "ksmserverrc", "General", "loginMode", "emptySession")
+
+    if low_ram:
+        _kcfg_set(kwrite, "kdeglobals", "KDE", "AnimationDurationFactor", "0")
+        _kcfg_set(kwrite, "kdeglobals", "PreviewSettings", "MaximumSize", "0")
+        _kcfg_set(kwrite, "kwinrc", "Compositing", "LatencyPolicy", "ExtremelyLow")
+        _kcfg_set(kwrite, "kwinrc", "Compositing", "GLTextureFilter", "0")
+        _kcfg_set(kwrite, "kwinrc", "Compositing", "WindowsBlockCompositing", "false")
+        _kcfg_set(kwrite, "kwinrc", "TabBox", "LayoutName", "compact")
+        for edge in ("TopLeft", "TopRight", "BottomLeft", "BottomRight"):
+            _kcfg_set(kwrite, "kwinrc", "ElectricBorders", edge, "None")
+        for plugin in UNUSED_KWIN_PLUGINS:
+            _kcfg_set(kwrite, "kwinrc", "Plugins", plugin, "false")
+        for mod in UNUSED_KDED6_MODULES:
+            _kcfg_set(kwrite, "kded6rc", f"Module-{mod}", "autoload", "false")
+        for plug in UNUSED_KRUNNER_PLUGINS:
+            _kcfg_set(kwrite, "krunnerrc", "Plugins", f"{plug}Enabled", "false")
+        for act_plug in (
+            "org.kde.ActivityManager.ResourceScoringEnabled",
+            "org.kde.ActivityManager.GlobalShortcutsEnabled",
+            "org.kde.ActivityManager.RunApplicationEnabled",
+            "org.kde.ActivityManager.VirtualDesktopSwitchEnabled",
+        ):
+            _kcfg_set(kwrite, "kactivitymanagerd-pluginsrc", "Plugins", act_plug, "false")
+        _kcfg_set(kwrite, "klipperrc", "General", "KeepClipboardContents", "false")
+        _kcfg_set(kwrite, "klipperrc", "General", "MaxClipItems", "1")
+        _kcfg_set(kwrite, "dolphinrc", "General", "BrowseThroughArchives", "false")
+        trim_plasma_applets(xdg_config_home() / "plasma-org.kde.plasma.desktop-appletsrc")
+    else:
+        _kcfg_set(kwrite, "kdeglobals", "KDE", "AnimationDurationFactor", "1")
+        for plugin in ("blurEnabled", "contrastEnabled", "kwin4_effect_fadingpopupsEnabled"):
+            _kcfg_set(kwrite, "kwinrc", "Plugins", plugin, "true")
+
+
+def ensure_krdp_cert() -> tuple[Path, Path]:
+    d = xdg_data_home() / "ztos-desktop"
+    d.mkdir(parents=True, exist_ok=True)
+    cert = d / "krdp.crt"
+    key = d / "krdp.key"
+    if cert.is_file() and key.is_file():
+        return cert, key
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key), "-out", str(cert),
+            "-days", "3650", "-subj", "/CN=ztos-desktop",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.chmod(key, 0o600)
+    os.chmod(cert, 0o644)
+    return cert, key
+
+
+def build_isolated_env(gpu_accel: str, session_id: str) -> dict[str, str]:
+    keep = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "LC_ALL", "XDG_RUNTIME_DIR",
+            "XDG_DATA_DIRS", "XDG_CONFIG_DIRS")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin")
+    env.setdefault("XDG_RUNTIME_DIR", str(xdg_runtime_dir()))
+    env["ZTOS_DESKTOP_SESSION_ID"] = session_id
+    env["MALLOC_ARENA_MAX"] = "2"
+    env["NO_AT_BRIDGE"] = "1"
+    env["GTK_A11Y"] = "none"
+    env["GNOME_ACCESSIBILITY"] = "0"
+    env["QT_ACCESSIBILITY"] = "0"
+    env["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] = "0"
+    env["MOZ_ENABLE_WAYLAND"] = "1"
+    env["QT_LOGGING_RULES"] = "*.debug=false"
+    if gpu_accel == "off":
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        env["KWIN_COMPOSE"] = "Q"
+        env["WLR_RENDERER"] = "pixman"
+    else:
+        # Mali-G71 (Exynos 8895) hits AFBC superblock/DATA_INVALID_FAULT in Panfrost
+        # when exporting DMA-BUFs to KRdp/PipeWire; disabling AFBC avoids GPU stalls.
+        env["PAN_MESA_DEBUG"] = "noafbc"
+    return env
+
+
+def detect_usb_bind() -> str:
+    ip_bin = shutil.which("ip")
+    if not ip_bin:
+        return "127.0.0.1"
+    try:
+        res = subprocess.run(
+            [ip_bin, "-4", "-o", "addr", "show", "dev", "usb0"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if res.returncode == 0:
+            for tok in res.stdout.split():
+                if "/" in tok and tok.split("/", 1)[0].count(".") == 3:
+                    return tok.split("/", 1)[0]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "127.0.0.1"
+
+
+def close_desktop_phone_app() -> None:
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in (my_pid, parent_pid):
+            continue
+        try:
+            if entry.stat().st_uid != my_uid:
+                continue
+            target = os.readlink(str(entry / "fd" / "1"))
+            if target.endswith("/os.ztos.desktop.log"):
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+
+
+def write_portal_config(rdir: Path, low_ram: bool) -> Path | None:
+    if not low_ram:
+        return None
+    cfg_root = rdir / "xdg-cfg"
+    pdir = cfg_root / "xdg-desktop-portal"
+    pdir.mkdir(parents=True, exist_ok=True)
+    body = "[preferred]\ndefault=none\n"
+    for name in ("portals.conf", "kde-portals.conf", "lxqt-portals.conf"):
+        (pdir / name).write_text(body, encoding="utf-8")
+    return cfg_root
+
+
+def find_phone_ztmetro_pid() -> int:
+    my_uid = os.getuid()
+    env_marker = b"ZTOS_DESKTOP_SESSION_ID="
+    pids: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            if entry.stat().st_uid != my_uid:
+                continue
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            if comm != "ztmetro":
+                continue
+            raw_env = (entry / "environ").read_bytes()
+            if env_marker in raw_env:
+                continue
+            pids.append(pid)
+        except OSError:
+            continue
+    return min(pids) if pids else 0
+
+
+def _symlink_mirror(src_dir: Path, dst_dir: Path, exclude: set[str]) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    if not src_dir.is_dir():
+        return
+    for item in src_dir.iterdir():
+        if item.name in exclude:
+            continue
+        target = dst_dir / item.name
+        if target.is_symlink():
+            try:
+                if target.resolve(strict=False) == item.resolve(strict=False):
+                    continue
+            except OSError:
+                pass
+            target.unlink(missing_ok=True)
+        elif target.exists():
+            continue
+        try:
+            target.symlink_to(item)
+        except OSError:
+            pass
+
+
+def prepare_ztmetro_home(rdir: Path) -> Path:
+    real_home = Path.home()
+    zhome = rdir / "ztmetro-home"
+    zcfg = zhome / ".config"
+    zm = zcfg / "ztmetro"
+    zcache = zhome / ".cache"
+
+    if zcache.is_symlink():
+        zcache.unlink()
+
+    _symlink_mirror(real_home, zhome, {".config", ".cache"})
+    _symlink_mirror(real_home / ".cache", zcache, {"ztmetro"})
+    (zcache / "ztmetro").mkdir(parents=True, exist_ok=True)
+    _symlink_mirror(real_home / ".config", zcfg, {"ztmetro"})
+    _symlink_mirror(real_home / ".config" / "ztmetro", zm, {"config"})
+
+    override_keys = {"mode", "desktop_mode", "lock", "timeout", "panel_turn", "scale", "display_size"}
+    lines: list[str] = []
+    real_cfg = real_home / ".config" / "ztmetro" / "config"
+    if real_cfg.is_file():
+        for raw in real_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            key = raw.split("#", 1)[0].split("=", 1)[0].strip()
+            if key in override_keys:
+                continue
+            lines.append(raw)
+    lines.extend([
+        "mode = desktop",
+        "desktop_mode = on",
+        "display_size = compact",
+        "lock = off",
+        "timeout = 0",
+        "panel_turn = 90",
+    ])
+    (zm / "config").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return zhome
+
+
+def prepare_ztmetro_runtime(rdir: Path, parent_rt: Path) -> Path:
+    zrt = rdir / "ztmetro-rt"
+    zrt.mkdir(parents=True, exist_ok=True)
+    os.chmod(zrt, 0o700)
+    for pat in ("wayland-*", "ztmetro.ctl", "ztmetro-mirror.sock"):
+        for p in zrt.glob(pat):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    (zrt / "ztmetro-logo-unlocked").touch()
+    for name in ("pipewire-0", "pipewire-0-manager", "pulse", "bus"):
+        src = parent_rt / name
+        dst = zrt / name
+        if src.exists():
+            if dst.is_symlink():
+                dst.unlink(missing_ok=True)
+            if not dst.exists():
+                try:
+                    dst.symlink_to(src)
+                except OSError:
+                    pass
+    return zrt
+
+
+def write_ztmetro_session_script(path: Path, zhome: Path, zrt: Path, parent_rt: Path,
+                                 width: int, height: int, scale: float, fps: int,
+                                 bind: str, port: int, perf_boost: bool, gpu_accel: bool,
+                                 focus_file: Path | None = None,
+                                 stream_pid_file: Path | None = None) -> None:
+    guard = _perfd_guard_snippet(perf_boost, focus_file)
+    gpu_flag = " -g" if gpu_accel else ""
+    stream_write = f'printf "%s\\n" "$WAYVNC_PID" > {shlex.quote(str(stream_pid_file))}' if stream_pid_file else ""
+    qzhome = shlex.quote(str(zhome))
+    qzrt = shlex.quote(str(zrt))
+    qprt = shlex.quote(str(parent_rt))
+    if abs(scale - 1.0) < 1e-3:
+        scale_env_line = "-u ZTMETRO_SCALE \\"
+    else:
+        eff_scale = max(1.0, round((min(width, height) / 360.0 * 0.875 * scale) * 20.0) / 20.0)
+        scale_env_line = f"ZTMETRO_SCALE={eff_scale:.2f} \\"
+    content = f"""#!/bin/sh
+set -u
+HOST_WL="${{WAYLAND_DISPLAY:-}}"
+[ -n "$HOST_WL" ] || exit 1
+
+{guard}
+
+if command -v wlr-randr >/dev/null 2>&1; then
+    wlr-randr --output HEADLESS-1 --custom-mode {width}x{height}@{fps}Hz --scale 1 >/dev/null 2>&1 || \\
+        wlr-randr --output HEADLESS-1 --custom-mode {width}x{height} --scale 1 >/dev/null 2>&1 || true
+fi
+
+wayvnc{gpu_flag} -R --max-fps={fps} {shlex.quote(bind)} {int(port)} &
+WAYVNC_PID=$!
+{stream_write}
+
+ln -sf {qprt}/"$HOST_WL" {qzrt}/"$HOST_WL"
+
+env -u WLR_BACKENDS -u WLR_LIBINPUT_NO_DEVICES -u DISPLAY \\
+    {scale_env_line}
+    WLR_BACKENDS=wayland \\
+    HOME={qzhome} \\
+    XDG_RUNTIME_DIR={qzrt} \\
+    WAYLAND_DISPLAY="$HOST_WL" \\
+    ZTMETRO_NESTED=1 \\
+    ZTMETRO_SIZE={width}x{height} \\
+    ZTMETRO_PANEL_TURN=90 \\
+    ztmetro &
+ZTM_PID=$!
+
+(
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if [ -p {qzrt}/ztmetro.ctl ]; then
+            printf 'orient 90\\ndesktopmode on\\n' > {qzrt}/ztmetro.ctl 2>/dev/null || true
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+) >/dev/null 2>&1 &
+
+trap 'kill "$ZTM_PID" "$WAYVNC_PID" "$PERFD_GUARD_PID" 2>/dev/null || true' INT TERM EXIT
+wait "$ZTM_PID"
+"""
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o755)
+
+
+def _perfd_guard_snippet(perf_boost: bool, focus_file: Path | None = None) -> str:
+    if not perf_boost:
+        return "PERFD_GUARD_PID="
+    ff = shlex.quote(str(focus_file)) if focus_file else '""'
+    return f"""(
+    FOCUS_FILE={ff}
+    while :; do
+        if [ -f /run/zrnperfd.status ] && grep -q '^screen=off$' /run/zrnperfd.status 2>/dev/null; then
+            printf 'deepsleep off\\nprofile performance\\nscreen on\\n' > /run/zrnperfd.ctl 2>/dev/null || true
+            if [ -n "$FOCUS_FILE" ] && [ -s "$FOCUS_FILE" ]; then
+                FPID=$(cat "$FOCUS_FILE" 2>/dev/null || true)
+                [ -n "$FPID" ] && printf 'focus %s ztos-desktop\\npolicy %s big\\n' "$FPID" "$FPID" > /run/zrnperfd.ctl 2>/dev/null || true
+            fi
+        fi
+        sleep 2
+    done
+) >/dev/null 2>&1 &
+PERFD_GUARD_PID=$!"""
+
+
+def write_labwc_kwin_config(labwc_dir: Path) -> None:
+    labwc_dir.mkdir(parents=True, exist_ok=True)
+    # Empty <keyboard/> and minimal <mouse/> pass all shortcuts and gestures
+    # straight through to nested kwin_wayland; windowRule strips borders and
+    # maximizes KWin's output window to fill HEADLESS-1.
+    rc_xml = """<?xml version="1.0"?>
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+  </core>
+  <keyboard>
+    <numlock>off</numlock>
+  </keyboard>
+  <mouse>
+    <context name="Client">
+      <mousebind button="Left" action="Press">
+        <action name="Focus" />
+        <action name="Raise" />
+      </mousebind>
+    </context>
+  </mouse>
+  <windowRules>
+    <windowRule identifier="*">
+      <action name="SetDecorations" decorations="none" />
+      <action name="Maximize" />
+    </windowRule>
+  </windowRules>
+</labwc_config>
+"""
+    (labwc_dir / "rc.xml").write_text(rc_xml, encoding="utf-8")
+
+
+def write_kde_vnc_session_scripts(session_script: Path, inner_script: Path,
+                                  width: int, height: int, scale: float, fps: int,
+                                  bind: str, port: int, low_ram: bool,
+                                  xwayland: bool, perf_boost: bool,
+                                  gpu_accel: bool,
+                                  focus_file: Path | None = None,
+                                  stream_pid_file: Path | None = None) -> None:
+    optional_daemons = ""
+    if not low_ram:
+        optional_daemons = """
+if [ -x /usr/lib/xdg-desktop-portal-kde ]; then
+    /usr/lib/xdg-desktop-portal-kde >/dev/null 2>&1 &
+fi
+"""
+    inner_content = f"""#!/bin/sh
+set -u
+export WAYLAND_DISPLAY="${{WAYLAND_DISPLAY:-wayland-ztos-desktop}}"
+export XDG_CURRENT_DESKTOP=KDE
+export XDG_SESSION_DESKTOP=KDE
+export XDG_SESSION_TYPE=wayland
+export KDE_SESSION_VERSION=6
+export KDE_FULL_SESSION=true
+export QT_QPA_PLATFORM=wayland
+export QT_WAYLAND_DISABLE_WINDOWDECORATION=0
+
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_DIRS KDE_SESSION_VERSION KDE_FULL_SESSION QT_QPA_PLATFORM >/dev/null 2>&1 || true
+fi
+
+kded6 >/dev/null 2>&1 &
+if [ -x /usr/lib/kglobalacceld ]; then
+    /usr/lib/kglobalacceld >/dev/null 2>&1 &
+elif command -v kglobalacceld >/dev/null 2>&1; then
+    kglobalacceld >/dev/null 2>&1 &
+fi
+if [ -x /usr/lib/kactivitymanagerd ]; then
+    /usr/lib/kactivitymanagerd >/dev/null 2>&1 &
+elif command -v kactivitymanagerd >/dev/null 2>&1; then
+    kactivitymanagerd >/dev/null 2>&1 &
+fi
+{optional_daemons}
+sleep 0.5
+exec plasmashell --no-respawn
+"""
+    inner_script.write_text(inner_content, encoding="utf-8")
+    os.chmod(inner_script, 0o755)
+
+    guard = _perfd_guard_snippet(perf_boost, focus_file)
+    xwl_flag = " --xwayland" if xwayland else ""
+    gpu_flag = " -g" if gpu_accel else ""
+    outer_content = f"""#!/bin/sh
+set -u
+HOST_WL="${{WAYLAND_DISPLAY:-}}"
+[ -n "$HOST_WL" ] || exit 1
+
+{guard}
+
+if command -v wlr-randr >/dev/null 2>&1; then
+    wlr-randr --output HEADLESS-1 --custom-mode {width}x{height}@{fps}Hz --scale 1 >/dev/null 2>&1 || \\
+        wlr-randr --output HEADLESS-1 --custom-mode {width}x{height} --scale 1 >/dev/null 2>&1 || true
+fi
+
+wayvnc{gpu_flag} --max-fps={fps} {shlex.quote(bind)} {int(port)} &
+WAYVNC_PID=$!
+{f'printf "%s\\n" "$WAYVNC_PID" > {shlex.quote(str(stream_pid_file))}' if stream_pid_file else ""}
+
+trap 'kill "$WAYVNC_PID" "$PERFD_GUARD_PID" 2>/dev/null || true' INT TERM EXIT
+
+env -u WAYLAND_DISPLAY -u DISPLAY kwin_wayland \\
+    --wayland-display "$HOST_WL" \\
+    --socket wayland-ztos-desktop \\
+    --width {width} \\
+    --height {height} \\
+    --scale {scale} \\
+    --no-lockscreen{xwl_flag} \\
+    --exit-with-session {shlex.quote(str(inner_script))}
+"""
+    session_script.write_text(outer_content, encoding="utf-8")
+    os.chmod(session_script, 0o755)
+
+
+def write_kde_session_script(path: Path, bind: str, port: int, user: str, password: str,
+                             cert: Path, key: Path, low_ram: bool, quality: int,
+                             codec: str, perf_boost: bool,
+                             focus_file: Path | None = None,
+                             stream_pid_file: Path | None = None) -> None:
+    optional_daemons = ""
+    if not low_ram:
+        optional_daemons = """
+if [ -x /usr/lib/xdg-desktop-portal-kde ]; then
+    /usr/lib/xdg-desktop-portal-kde >/dev/null 2>&1 &
+fi
+"""
+    codec_env = "export KRDP_DISABLE_H264=1\n" if codec == "progressive" else ""
+    guard = _perfd_guard_snippet(perf_boost, focus_file)
+    content = f"""#!/bin/sh
+set -u
+export WAYLAND_DISPLAY="${{WAYLAND_DISPLAY:-wayland-ztos-desktop}}"
+export XDG_CURRENT_DESKTOP=KDE
+export XDG_SESSION_DESKTOP=KDE
+export XDG_SESSION_TYPE=wayland
+export KDE_SESSION_VERSION=6
+export KDE_FULL_SESSION=true
+export QT_QPA_PLATFORM=wayland
+export QT_WAYLAND_DISABLE_WINDOWDECORATION=0
+{codec_env}
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_DIRS KDE_SESSION_VERSION KDE_FULL_SESSION QT_QPA_PLATFORM >/dev/null 2>&1 || true
+fi
+
+{guard}
+
+kded6 >/dev/null 2>&1 &
+if [ -x /usr/lib/kglobalacceld ]; then
+    /usr/lib/kglobalacceld >/dev/null 2>&1 &
+elif command -v kglobalacceld >/dev/null 2>&1; then
+    kglobalacceld >/dev/null 2>&1 &
+fi
+if [ -x /usr/lib/kactivitymanagerd ]; then
+    /usr/lib/kactivitymanagerd >/dev/null 2>&1 &
+elif command -v kactivitymanagerd >/dev/null 2>&1; then
+    kactivitymanagerd >/dev/null 2>&1 &
+fi
+{optional_daemons}
+sleep 0.5
+plasmashell --no-respawn &
+SHELL_PID=$!
+
+sleep 1
+krdpserver \\
+    --plasma \\
+    --address {shlex.quote(bind)} \\
+    --port {int(port)} \\
+    --quality {int(quality)} \\
+    --adaptive-quality \\
+    --username {shlex.quote(user)} \\
+    --password {shlex.quote(password)} \\
+    --certificate {shlex.quote(str(cert))} \\
+    --certificate-key {shlex.quote(str(key))} &
+KRDP_PID=$!
+{f'printf "%s\\n" "$KRDP_PID" > {shlex.quote(str(stream_pid_file))}' if stream_pid_file else ""}
+
+trap 'kill "$PERFD_GUARD_PID" "$KRDP_PID" "$SHELL_PID" 2>/dev/null || true' INT TERM
+wait "$SHELL_PID"
+"""
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o755)
+
+
+def write_lxqt_session_script(path: Path, width: int, height: int, scale: float, fps: int,
+                              bind: str, port: int, perf_boost: bool,
+                              gpu_accel: bool,
+                              focus_file: Path | None = None,
+                              stream_pid_file: Path | None = None) -> None:
+    guard = _perfd_guard_snippet(perf_boost, focus_file)
+    gpu_flag = " -g" if gpu_accel else ""
+    stream_write = f'printf "%s\\n" "$WAYVNC_PID" > {shlex.quote(str(stream_pid_file))}' if stream_pid_file else ""
+    content = f"""#!/bin/sh
+set -u
+export XDG_CURRENT_DESKTOP=LXQt
+export XDG_SESSION_TYPE=wayland
+export QT_QPA_PLATFORM=wayland
+export QT_QPA_PLATFORMTHEME=lxqt
+
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_DIRS QT_QPA_PLATFORM >/dev/null 2>&1 || true
+fi
+
+{guard}
+
+if command -v wlr-randr >/dev/null 2>&1; then
+    wlr-randr --output HEADLESS-1 --custom-mode {width}x{height}@{fps}Hz --scale {scale} >/dev/null 2>&1 || \\
+        wlr-randr --output HEADLESS-1 --custom-mode {width}x{height} --scale {scale} >/dev/null 2>&1 || true
+fi
+
+pcmanfm-qt --desktop >/dev/null 2>&1 &
+lxqt-panel >/dev/null 2>&1 &
+lxqt-runner -d >/dev/null 2>&1 &
+
+wayvnc{gpu_flag} --max-fps={fps} {shlex.quote(bind)} {int(port)} &
+WAYVNC_PID=$!
+{stream_write}
+
+trap 'kill "$WAYVNC_PID" "$PERFD_GUARD_PID" 2>/dev/null || true' INT TERM EXIT
+wait "$WAYVNC_PID"
+"""
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o755)
+
+
+def wait_port(host: str, port: int, proc: subprocess.Popen, timeout_s: float) -> bool:
+    check_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            with socket.create_connection((check_host, port), timeout=0.3):
+                return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def ensure_exit_shortcut() -> None:
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Exit Desktop Mode\n"
+        "Comment=Stop ztOS Desktop Mode and return to phone mode\n"
+        "Exec=/usr/local/bin/ztos-desktop stop\n"
+        "Icon=system-log-out\n"
+        "Terminal=false\n"
+        "Categories=System;\n"
+        "OnlyShowIn=KDE;LXQt;\n"
+    )
+    apps_dir = xdg_data_home() / "applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    app_file = apps_dir / "ztos-exit-desktop.desktop"
+    app_file.write_text(content, encoding="utf-8")
+    os.chmod(app_file, 0o644)
+
+    desktop_dir = Path.home() / "Desktop"
+    if shutil.which("xdg-user-dir"):
+        try:
+            res = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True, timeout=2)
+            cand = res.stdout.strip()
+            if res.returncode == 0 and cand:
+                desktop_dir = Path(cand)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    desktop_dir.mkdir(parents=True, exist_ok=True)
+    desk_file = desktop_dir / "ztos-exit-desktop.desktop"
+    desk_file.write_text(content, encoding="utf-8")
+    os.chmod(desk_file, 0o755)
+
+
+def stop_all_unlocked() -> None:
+    sp = state_path()
+    data = None
+    if sp.is_file():
+        try:
+            data = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+
+    my_pid = os.getpid()
+    my_pgid = os.getpgrp()
+    pgid = int((data or {}).get("pgid") or (data or {}).get("pid") or 0)
+    pid = int((data or {}).get("pid") or 0)
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if pgid > 0 and pgid != my_pgid:
+            try:
+                os.killpg(pgid, sig)
+            except OSError:
+                pass
+        elif pid > 0 and pid != my_pid:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        for spid in pids_for_all_desktop_sessions():
+            if spid != my_pid:
+                try:
+                    os.kill(spid, sig)
+                except OSError:
+                    pass
+        if sig == signal.SIGTERM:
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                alive = (pid > 0 and pid != my_pid and pid_alive(pid)) or any(
+                    spid != my_pid and pid_alive(spid) for spid in pids_for_all_desktop_sessions()
+                )
+                if not alive:
+                    break
+                time.sleep(0.15)
+            still = (pid > 0 and pid != my_pid and pid_alive(pid)) or any(
+                spid != my_pid and pid_alive(spid) for spid in pids_for_all_desktop_sessions()
+            )
+            if not still:
+                break
+
+    (runtime_dir() / "focus.pid").unlink(missing_ok=True)
+    (runtime_dir() / "stream.pid").unlink(missing_ok=True)
+    real_shell_pid = int((data or {}).get("real_shell_pid") or 0)
+    if real_shell_pid > 0 and pid_alive(real_shell_pid):
+        write_perfd(f"shell {real_shell_pid}")
+    if data and data.get("perf_boost_applied"):
+        focus_pid = int(data.get("focus_pid") or pid or 0)
+        if focus_pid > 0:
+            write_perfd(f"policy {focus_pid} normal\nfocus 0")
+        restore_perfd(
+            data.get("prev_perfd_profile"),
+            data.get("prev_perfd_deepsleep"),
+            data.get("prev_perfd_screen"),
+        )
+
+    sp.unlink(missing_ok=True)
+    cleanup_sockets()
+
+
+def cmd_stop(quiet: bool = False) -> int:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    with session_lock():
+        stop_all_unlocked()
+    if not quiet:
+        print("stopped")
+    return 0
+
+
+def cmd_start(args) -> int:
+    with session_lock():
+        cfg = load_config()
+        env_name = args.env or cfg["default_env"]
+        if env_name not in ("kde", "lxqt", "ztmetro"):
+            print(f"unknown environment: {env_name}", file=sys.stderr)
+            return 2
+
+        if args.reuse:
+            existing = read_session_state()
+            if existing and existing.get("env") == env_name:
+                conflicts = (
+                    (args.width is not None and int(args.width) != int(existing.get("width", 0)))
+                    or (args.height is not None and int(args.height) != int(existing.get("height", 0)))
+                    or (args.scale is not None and abs(float(args.scale) - float(existing.get("scale", 1.0))) > 1e-3)
+                    or (args.fps is not None and int(args.fps) != int(existing.get("fps", 0)))
+                    or (args.port is not None and int(args.port) != int(existing.get("port", 0)))
+                    or (args.bind not in (None, "auto") and args.bind != existing.get("bind"))
+                )
+                if not conflicts:
+                    notify_ztmetro("home")
+                    close_desktop_phone_app()
+                    if args.json:
+                        print(json.dumps(existing))
+                    else:
+                        print(f"running {existing['env']} ({existing['protocol']} on {existing['bind']}:{existing['port']}, pid={existing['pid']})")
+                    return 0
+
+        if not env_installed(env_name):
+            msg = f"{env_name} is not installed. Install it from the Desktop app or run s8p-desktop.sh --install {env_name}."
+            if args.json:
+                print(json.dumps({"running": False, "error": msg, "env": env_name}))
+            else:
+                print(msg, file=sys.stderr)
+            return 1
+
+        width = int(args.width if args.width is not None else cfg["width"])
+        height = int(args.height if args.height is not None else cfg["height"])
+        scale = float(args.scale if args.scale is not None else cfg["scale"])
+        fps = int(args.fps if args.fps is not None else cfg["fps"])
+        gpu_accel = cfg["gpu_accel"]
+        low_ram = cfg["low_ram"] == "on"
+        xwayland = cfg["xwayland"] == "on"
+        perf_boost = cfg["perf_boost"] == "on"
+        kde_transport = cfg["kde_transport"]
+        rdp_codec = cfg["rdp_codec"]
+        rdp_quality = int(cfg["rdp_quality"])
+        req_bind = (args.bind or "auto").strip()
+        bind = detect_usb_bind() if req_bind == "auto" else req_bind
+
+        if env_name == "kde":
+            if not env_installed("kde", kde_transport):
+                alt_transport = "rdp" if kde_transport == "vnc" else "vnc"
+                if env_installed("kde", alt_transport):
+                    kde_transport = alt_transport
+                else:
+                    msg = "kde is not installed. Install it from the Desktop app or run s8p-desktop.sh --install kde."
+                    if args.json:
+                        print(json.dumps({"running": False, "error": msg, "env": env_name}))
+                    else:
+                        print(msg, file=sys.stderr)
+                    return 1
+            protocol = kde_transport
+        else:
+            if not env_installed(env_name):
+                msg = f"{env_name} is not installed. Install it from the Desktop app or run s8p-desktop.sh --install {env_name}."
+                if args.json:
+                    print(json.dumps({"running": False, "error": msg, "env": env_name}))
+                else:
+                    print(msg, file=sys.stderr)
+                return 1
+            protocol = "vnc"
+
+        port = int(args.port if args.port is not None else (cfg["rdp_port"] if protocol == "rdp" else cfg["vnc_port"]))
+        rdp_user = cfg["rdp_user"]
+        rdp_password = cfg["rdp_password"]
+
+        had_session = state_path().is_file()
+        stop_all_unlocked()
+        if had_session:
+            time.sleep(0.05)
+
+        rdir = runtime_dir()
+        rdir.mkdir(parents=True, exist_ok=True)
+        lp = rotate_log()
+        session_script = rdir / "session.sh"
+        focus_file = rdir / "focus.pid"
+        focus_file.unlink(missing_ok=True)
+        stream_pid_file = rdir / "stream.pid"
+        stream_pid_file.unlink(missing_ok=True)
+        session_id = f"{os.getpid()}-{int(time.time() * 1000)}"
+        iso_env = build_isolated_env(gpu_accel, session_id)
+        portal_cfg = write_portal_config(rdir, low_ram)
+        if portal_cfg:
+            iso_env["XDG_CONFIG_DIRS"] = f"{portal_cfg}:{iso_env.get('XDG_CONFIG_DIRS') or '/etc/xdg'}"
+
+        prev_profile = None
+        prev_deepsleep = None
+        prev_screen = None
+        boost_applied = False
+        if perf_boost:
+            pst = read_perfd_status()
+            prev_profile = pst.get("profile")
+            prev_deepsleep = pst.get("deepsleep")
+            prev_screen = pst.get("screen")
+            if PERFD_CTL_PATH.exists():
+                write_perfd("deepsleep off\nprofile performance\nscreen on")
+                boost_applied = True
+
+        if cfg["keep_awake"] == "on":
+            notify_ztmetro("screen on")
+
+        ensure_exit_shortcut()
+
+        use_drm_vnc = gpu_accel == "on" and Path("/dev/dri/renderD128").exists()
+        real_shell_pid = find_phone_ztmetro_pid() if env_name == "ztmetro" else 0
+        if env_name == "kde" and protocol == "vnc":
+            labwc_dir = rdir / "labwc"
+            inner_script = rdir / "kde-inner.sh"
+            write_labwc_kwin_config(labwc_dir)
+            write_kde_vnc_session_scripts(
+                session_script, inner_script, width, height, scale, fps,
+                bind, port, low_ram, xwayland, perf_boost, use_drm_vnc,
+                focus_file, stream_pid_file,
+            )
+            iso_env["WLR_BACKENDS"] = "headless"
+            iso_env["WLR_LIBINPUT_NO_DEVICES"] = "1"
+            if use_drm_vnc:
+                iso_env["WLR_RENDER_DRM_DEVICE"] = "/dev/dri/renderD128"
+            cmd = [
+                "dbus-run-session", "--",
+                "labwc",
+                "-C", str(labwc_dir),
+                "-S", str(session_script),
+            ]
+            timeout_s = 30.0
+        elif env_name == "kde":
+            cert, key = ensure_krdp_cert()
+            write_kde_session_script(
+                session_script, bind, port, rdp_user, rdp_password, cert, key,
+                low_ram, rdp_quality, rdp_codec, perf_boost, focus_file,
+                stream_pid_file,
+            )
+            cmd = [
+                "dbus-run-session", "--",
+                "kwin_wayland",
+                "--socket", "wayland-ztos-desktop",
+                "--virtual",
+                "--width", str(width),
+                "--height", str(height),
+                "--scale", str(scale),
+                "--no-lockscreen",
+            ]
+            if xwayland:
+                cmd.append("--xwayland")
+            cmd.extend(["--exit-with-session", str(session_script)])
+            timeout_s = 30.0
+        elif env_name == "ztmetro":
+            labwc_dir = rdir / "labwc"
+            write_labwc_kwin_config(labwc_dir)
+            zhome = prepare_ztmetro_home(rdir)
+            zrt = prepare_ztmetro_runtime(rdir, xdg_runtime_dir())
+            write_ztmetro_session_script(
+                session_script, zhome, zrt, xdg_runtime_dir(),
+                width, height, scale, fps, bind, port, perf_boost, use_drm_vnc,
+                focus_file, stream_pid_file,
+            )
+            iso_env["WLR_BACKENDS"] = "headless"
+            iso_env["WLR_LIBINPUT_NO_DEVICES"] = "1"
+            if use_drm_vnc:
+                iso_env["WLR_RENDER_DRM_DEVICE"] = "/dev/dri/renderD128"
+            cmd = [
+                "dbus-run-session", "--",
+                "labwc",
+                "-C", str(labwc_dir),
+                "-S", str(session_script),
+            ]
+            timeout_s = 20.0
+        else:
+            iso_env["WLR_BACKENDS"] = "headless"
+            iso_env["WLR_LIBINPUT_NO_DEVICES"] = "1"
+            if use_drm_vnc:
+                iso_env["WLR_RENDER_DRM_DEVICE"] = "/dev/dri/renderD128"
+            write_lxqt_session_script(
+                session_script, width, height, scale, fps, bind, port, perf_boost, use_drm_vnc,
+                focus_file, stream_pid_file,
+            )
+            cmd = [
+                "dbus-run-session", "--",
+                "labwc",
+                "-s", str(session_script),
+            ]
+            timeout_s = 15.0
+
+        if env_name == "kde":
+            apply_kde_tuning(low_ram)
+
+        if perf_boost and shutil.which("nice"):
+            try:
+                if resource.getrlimit(resource.RLIMIT_NICE)[0] >= 28:
+                    cmd = ["nice", "-n", "-8", *cmd]
+            except (OSError, ValueError):
+                pass
+
+        log_f = open(lp, "a", encoding="utf-8")
+        log_f.write(
+            f"=== starting {env_name} ({width}x{height}@{fps} scale={scale} gpu={gpu_accel} low_ram={low_ram} xwayland={xwayland} proto={protocol} codec={rdp_codec}) ===\n"
+        )
+        log_f.flush()
+
+        proc = subprocess.Popen(
+            cmd,
+            env=iso_env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log_f.close()
+
+        if not wait_port(bind, port, proc, timeout_s):
+            rc = proc.poll()
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            for spid in pids_for_all_desktop_sessions():
+                try:
+                    os.kill(spid, signal.SIGTERM)
+                except OSError:
+                    pass
+            if real_shell_pid > 0 and pid_alive(real_shell_pid):
+                write_perfd(f"shell {real_shell_pid}")
+            if boost_applied:
+                restore_perfd(prev_profile, prev_deepsleep, prev_screen)
+            cleanup_sockets()
+            tail = tail_log(20)
+            msg = f"desktop failed to start (rc={rc}); check {lp}"
+            if args.json:
+                print(json.dumps({"running": False, "error": msg, "log_tail": tail, "env": env_name}))
+            else:
+                print(msg, file=sys.stderr)
+                if tail:
+                    print(tail, file=sys.stderr)
+            return 1
+
+        focus_pid = proc.pid
+        if stream_pid_file.is_file():
+            try:
+                sp_val = int(stream_pid_file.read_text(encoding="utf-8").strip())
+                if sp_val > 0 and pid_alive(sp_val):
+                    focus_pid = sp_val
+            except (OSError, ValueError):
+                pass
+
+        info = {
+            "running": True,
+            "env": env_name,
+            "protocol": protocol,
+            "codec": rdp_codec if protocol == "rdp" else "vnc",
+            "bind": bind,
+            "port": port,
+            "user": rdp_user if protocol == "rdp" else "",
+            "password": rdp_password if protocol == "rdp" else "",
+            "width": width,
+            "height": height,
+            "scale": scale,
+            "fps": fps,
+            "gpu_accel": gpu_accel,
+            "low_ram": "on" if low_ram else "off",
+            "xwayland": "on" if xwayland else "off",
+            "perf_boost_applied": boost_applied,
+            "focus_pid": focus_pid,
+            "real_shell_pid": real_shell_pid,
+            "prev_perfd_profile": prev_profile,
+            "prev_perfd_deepsleep": prev_deepsleep,
+            "prev_perfd_screen": prev_screen,
+            "pid": proc.pid,
+            "pgid": proc.pid,
+            "session_id": session_id,
+            "started_at": int(time.time()),
+        }
+        tmp = state_path().with_suffix(".tmp")
+        tmp.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(state_path())
+
+        notify_ztmetro("home")
+        close_desktop_phone_app()
+        if boost_applied:
+            time.sleep(0.15)
+            focus_file.write_text(str(focus_pid), encoding="utf-8")
+            write_perfd(f"focus {focus_pid} ztos-desktop\npolicy {focus_pid} big")
+
+        if args.json:
+            print(json.dumps(info))
+        else:
+            print(f"running {env_name} ({protocol} on {bind}:{port}, pid={proc.pid})")
+        return 0
+
+
+def cmd_status(args) -> int:
+    cfg = load_config()
+    sess = read_session_state()
+    pkg = read_pkg_status()
+    data = {
+        "installed": {
+            "kde": env_installed("kde"),
+            "lxqt": env_installed("lxqt"),
+            "ztmetro": env_installed("ztmetro"),
+        },
+        "running": sess is not None,
+        "session": sess,
+        "pkg": pkg,
+        "config": cfg,
+    }
+    if args.json:
+        print(json.dumps(data))
+    else:
+        print(f"installed: kde={data['installed']['kde']} lxqt={data['installed']['lxqt']} ztmetro={data['installed']['ztmetro']}")
+        if sess:
+            print(f"session: {sess['env']} ({sess['protocol']} {sess['bind']}:{sess['port']} pid={sess['pid']})")
+        else:
+            print("session: stopped")
+        print(f"pkg: {pkg['raw']}")
+    return 0
+
+
+def cmd_config(args) -> int:
+    cfg = load_config()
+    if args.cfg_cmd == "get":
+        if args.key:
+            if args.key not in cfg:
+                print(f"unknown key: {args.key}", file=sys.stderr)
+                return 2
+            print(cfg[args.key])
+        else:
+            for k in DEFAULTS:
+                print(f"{k} = {cfg[k]}")
+        return 0
+    if args.cfg_cmd == "set":
+        try:
+            cfg[args.key] = validate_kv(args.key, args.value)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        save_config(cfg)
+        print(f"{args.key} = {cfg[args.key]}")
+        return 0
+    return 2
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="ztos-desktop")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_status = sub.add_parser("status")
+    sp_status.add_argument("--json", action="store_true")
+
+    sp_start = sub.add_parser("start")
+    sp_start.add_argument("--env", choices=["kde", "lxqt", "ztmetro"])
+    sp_start.add_argument("--width", type=int)
+    sp_start.add_argument("--height", type=int)
+    sp_start.add_argument("--scale", type=float)
+    sp_start.add_argument("--fps", type=int)
+    sp_start.add_argument("--port", type=int)
+    sp_start.add_argument("--bind", default="auto")
+    sp_start.add_argument("--reuse", action="store_true")
+    sp_start.add_argument("--json", action="store_true")
+
+    sub.add_parser("stop")
+
+    sp_cfg = sub.add_parser("config")
+    cfg_sub = sp_cfg.add_subparsers(dest="cfg_cmd", required=True)
+    sp_get = cfg_sub.add_parser("get")
+    sp_get.add_argument("key", nargs="?")
+    sp_set = cfg_sub.add_parser("set")
+    sp_set.add_argument("key")
+    sp_set.add_argument("value")
+
+    args = p.parse_args()
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "start":
+        return cmd_start(args)
+    if args.cmd == "stop":
+        return cmd_stop()
+    if args.cmd == "config":
+        return cmd_config(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

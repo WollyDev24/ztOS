@@ -1,0 +1,6 @@
+[Unit]
+Description=ztOS Desktop: remove %i environment
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ztos-desktop-pkg remove %i
