@@ -2,7 +2,7 @@
 id = "com.zerone.telegram"
 name = "Telegram"
 caps = "TELEGRAM"
-version = "1.0.0"
+version = "1.0.1"
 entry = "main.py"
 icon = "icon.svg"
 description = "Native Metro Telegram client for ztOS"

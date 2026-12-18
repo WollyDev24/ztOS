@@ -194,6 +194,26 @@ class TelegramClientTests(unittest.TestCase):
                 data = json.loads(f.read())
             self.assertEqual(data["api_id"], 424242)
 
+        # Bundled credentials.json fallback & env override
+        from unittest.mock import patch
+        bundled_bytes = json.dumps({"api_id": 112233, "api_hash": "bundledhashvalue0000000000000000"}).encode("utf-8")
+        with patch("tdlib_client._read_json_file", return_value={}), \
+             patch("ztos.resource", return_value=bundled_bytes):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TELEGRAM_API_ID", None)
+                os.environ.pop("TELEGRAM_API_HASH", None)
+                os.environ.pop("ZTOS_TELEGRAM_API_ID", None)
+                os.environ.pop("ZTOS_TELEGRAM_API_HASH", None)
+                aid, ahash, _ = load_api_credentials(store)
+                self.assertEqual(aid, 112233)
+                self.assertEqual(ahash, "bundledhashvalue0000000000000000")
+
+                os.environ["TELEGRAM_API_ID"] = "556677"
+                os.environ["TELEGRAM_API_HASH"] = "overridehashvalue000000000000000"
+                aid, ahash, _ = load_api_credentials(store)
+                self.assertEqual(aid, 556677)
+                self.assertEqual(ahash, "overridehashvalue000000000000000")
+
     def test_tdlib_worker_auth_state_machine_phone_and_qr(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake = _FakeTdBinding()
@@ -440,14 +460,6 @@ class TelegramClientTests(unittest.TestCase):
             _pump_events(120)
 
             self.assertEqual([f["title"] for f in state.chat_folders], ["Work", "News"])
-            # Verify loadChats was called for both chatListFolder IDs
-            folder_loads = [
-                q["chat_list"]["chat_folder_id"]
-                for q in fake.sent
-                if q.get("@type") == "loadChats" and (q.get("chat_list") or {}).get("@type") == "chatListFolder"
-            ]
-            self.assertEqual(sorted(folder_loads), [10, 20])
-
             # Multi-folder membership preserved
             self.assertEqual(len(state.sorted_chats("folder:10")), 1)
             self.assertEqual(len(state.sorted_chats("folder:20")), 1)
@@ -456,8 +468,16 @@ class TelegramClientTests(unittest.TestCase):
             pivot = MainPivot(self.app, state, tm, on_logout=lambda: None)
             self.assertIn("folder:10", pivot.p_chats._filter_btns)
             self.assertIn("folder:20", pivot.p_chats._filter_btns)
+            # Folders load lazily on tap (no startup RPC storm)
             pivot.p_chats._set_filter("folder:10")
             self.assertEqual(len(pivot.p_chats._items), 1)
+            pivot.p_chats._set_filter("folder:20")
+            folder_loads = [
+                q["chat_list"]["chat_folder_id"]
+                for q in fake.sent
+                if q.get("@type") == "loadChats" and (q.get("chat_list") or {}).get("@type") == "chatListFolder"
+            ]
+            self.assertEqual(sorted(folder_loads), [10, 20])
 
             state.shutdown()
 
@@ -598,6 +618,59 @@ class TelegramClientTests(unittest.TestCase):
                 _pump_events(120)
 
                 self.assertEqual(notified, [("Unmuted Friend", "Hey there!")])
+            state.shutdown()
+
+    def test_startup_burst_coalescing(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = _FakeTdBinding()
+            worker = TdlibWorker(data_root=tmp, binding_factory=lambda: fake)
+            store = _DummyStore({"api_id": 12345, "api_hash": "0123456789abcdef"})
+            state = TelegramState(store, tdlib=worker)
+
+            chat_signals = []
+            tile_calls = []
+            state.chats_updated.connect(lambda: chat_signals.append(1))
+            with patch("ztos.tile_update", side_effect=lambda *a, **k: tile_calls.append(1)):
+                self.assertTrue(state.start_engine())
+                # Push 1,500 rapid startup events (500 users + 500 chats + 500 positions)
+                for i in range(500):
+                    uid = 10000 + i
+                    cid = 20000 + i
+                    fake.push_event({
+                        "@type": "updateUser",
+                        "user": {"id": uid, "first_name": f"User{i}", "status": {"@type": "userStatusRecently"}},
+                    })
+                    fake.push_event({
+                        "@type": "updateNewChat",
+                        "chat": {
+                            "id": cid,
+                            "type": {"@type": "chatTypePrivate", "user_id": uid},
+                            "title": f"Chat {i}",
+                            "positions": [],
+                            "unread_count": i % 3,
+                        },
+                    })
+                    fake.push_event({
+                        "@type": "updateChatPosition",
+                        "chat_id": cid,
+                        "position": {"list": {"@type": "chatListMain"}, "order": str(1000 + i), "is_pinned": False},
+                    })
+
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    QCoreApplication.processEvents()
+                    time.sleep(0.005)
+                    if len(state.chats) >= 500 and len(state.users) >= 500 and not worker._pending:
+                        break
+                # Wait for final coalesced UI & tile flushes
+                _pump_events(950)
+
+                self.assertEqual(len(state.users), 500)
+                self.assertEqual(len(state.chats), 500)
+                self.assertLess(len(chat_signals), 50)
+                self.assertLessEqual(len(tile_calls), 5)
             state.shutdown()
 
 

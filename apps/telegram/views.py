@@ -335,9 +335,11 @@ class ChatsPage(VirtualListPage):
         self.app_ref = app
         self.state = state
         self._items: List[dict] = []
+        self._dirty = False
+        self._last_load_more_count = 0
 
         self._rebuild_filters()
-        self.state.folders_updated.connect(self._rebuild_filters)
+        self.state.folders_updated.connect(self._on_folders_updated)
         self.state.chats_updated.connect(self._on_chats_updated)
         self.state.connection_changed.connect(lambda _: self.schedule_repaint())
         self.state.media.image_ready.connect(lambda *_: self.schedule_repaint())
@@ -346,7 +348,13 @@ class ChatsPage(VirtualListPage):
 
     def shown(self):
         self._rebuild_filters()
-        self._sync()
+        if self._dirty or not self._items:
+            self._dirty = False
+            self._sync()
+
+    def _on_folders_updated(self):
+        self._rebuild_filters()
+        self._on_chats_updated()
 
     def _desired_filters(self) -> List[tuple]:
         filters: List[tuple] = [("all", "All")]
@@ -383,7 +391,29 @@ class ChatsPage(VirtualListPage):
         self._style_filters()
 
     def _on_chats_updated(self):
+        if not self.isVisible() and self._items:
+            self._dirty = True
+            return
+        self._dirty = False
         self._sync()
+
+    def _maybe_load_more_chats(self):
+        if self._filter_kind.startswith("folder:"):
+            return
+        top = self._max()
+        if top > 0 and self.canvas.scroll_value() >= top - 160 and len(self._items) != self._last_load_more_count:
+            self._last_load_more_count = len(self._items)
+            self.state.load_chats(limit=40)
+
+    def _drag_to(self, raw: float):
+        super()._drag_to(raw)
+        self._maybe_load_more_chats()
+
+    def _v_fling_step(self, now: float) -> bool:
+        going = super()._v_fling_step(now)
+        if not going:
+            self._maybe_load_more_chats()
+        return going
 
     def _style_filters(self):
         acc = self.theme.accent_hex
@@ -543,17 +573,29 @@ class ContactsPage(VirtualListPage):
         self._query = ""
         self._rows: List[tuple] = []  # ("local", user_dict) | ("global", result_dict)
         self._global_results: List[dict] = []
+        self._dirty = False
 
         self._search_timer = QTimer(self, singleShot=True, interval=320)
         self._search_timer.timeout.connect(self._run_global_search)
 
         self._search.textChanged.connect(self._on_query_changed)
-        self.state.contacts_updated.connect(self._sync)
+        self.state.contacts_updated.connect(self._on_contacts_updated)
         self.state.global_search_updated.connect(self._on_global_results)
         self.state.media.image_ready.connect(lambda *_: self.schedule_repaint())
-        self._sync()
+        if self.state.demo_mode:
+            self._sync()
 
     def shown(self):
+        self.state.ensure_contacts_loaded()
+        if self._dirty or not self._rows:
+            self._dirty = False
+            self._sync()
+
+    def _on_contacts_updated(self):
+        if not self.isVisible() and self._rows:
+            self._dirty = True
+            return
+        self._dirty = False
         self._sync()
 
     def _on_query_changed(self, text: str):
@@ -942,14 +984,14 @@ class SettingsPage(ztos.Page):
             "view devices signed into your Telegram account",
             on_tap=lambda: self.app_ref.push(ActiveSessionsPage(self.state)),
         )
-        self._cache_entry = self.entry("clear media cache", self._cache_detail(), on_tap=self._clear_cache)
+        self._cache_entry = self.entry("clear media cache", "tap to check or clear", on_tap=self._clear_cache)
         self.entry("log out", "sign out of this Telegram session", on_tap=self._confirm_logout)
 
         self.theme.changed.connect(self._sync)
-        self.state.connection_changed.connect(lambda _: self._sync())
+        self.state.connection_changed.connect(lambda _: self._sync(refresh_cache=False))
 
     def shown(self):
-        self._sync()
+        self._sync(refresh_cache=True)
 
     def _accent_detail(self) -> str:
         if self.theme.follow_system_accent:
@@ -990,13 +1032,14 @@ class SettingsPage(ztos.Page):
             lambda idx: self.on_logout() if idx == 0 else None,
         )
 
-    def _sync(self):
+    def _sync(self, refresh_cache: bool = False):
         self._accent_entry.set_detail(self._accent_detail())
         self._theme_entry.set_detail(
             f"{self.theme.theme_mode} ({'light' if self.theme.is_light else 'dark'})"
         )
         self._conn_entry.set_detail(self.state.connection_state)
-        self._cache_entry.set_detail(self._cache_detail())
+        if refresh_cache and self.isVisible():
+            self._cache_entry.set_detail(self._cache_detail())
 
 
 # ---- Four-Tab Root Pivot with Live Theme-Aware Titles ----------------------

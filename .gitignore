@@ -59,6 +59,7 @@ apps/youtube/ztyoutube-login
 apps/kdeconnect/ztconnect
 apps/kdeconnect/ztconnectd
 apps/telegram/config.json
+apps/telegram/credentials.json
 apps/telegram/libtdjson.so
 
 # Windows Phone UI sounds (from the OS Sound Kit): Microsoft's audio, not ours to

@@ -28,7 +28,7 @@
       "id": "telegram",
       "desktop_id": "com.zerone.telegram",
       "name": "Telegram",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "summary": "Native Metro Telegram client for ztOS",
       "author": "WollyDev24",
       "licence": "GPL-2.0-or-later",

@@ -349,10 +349,28 @@ class TelegramState(QObject):
 
         self._tdlib_params_sent = False
         self._contacts_loaded = False
+        self._contacts_loading = False
         self._chats_loaded = False
         self._demo_next_msg_id = 10000
 
-        self.tdlib.update_received.connect(self._on_tdlib_update)
+        # Coalesced UI & live-tile flush state (prevents startup burst freezes)
+        self._dirty_chats = False
+        self._dirty_contacts = False
+        self._dirty_folders = False
+        self._dirty_user = False
+        self._dirty_msg_chats: set[int] = set()
+        self._last_ui_flush: float = 0.0
+        self._ui_flush_timer = QTimer(self)
+        self._ui_flush_timer.setSingleShot(True)
+        self._ui_flush_timer.setInterval(60)
+        self._ui_flush_timer.timeout.connect(self._flush_ui_updates)
+
+        self._tile_timer = QTimer(self)
+        self._tile_timer.setSingleShot(True)
+        self._tile_timer.setInterval(800)
+        self._tile_timer.timeout.connect(self._update_live_tile)
+
+        self.tdlib.events_batch_received.connect(self._on_tdlib_batch)
         self.tdlib.worker_error.connect(self._on_worker_error)
 
     # ---- Credential & Engine lifecycle ----
@@ -398,6 +416,8 @@ class TelegramState(QObject):
 
     def shutdown(self) -> None:
         self._typing_timer.stop()
+        self._ui_flush_timer.stop()
+        self._tile_timer.stop()
         self.tdlib.stop()
         self.media.shutdown()
 
@@ -521,11 +541,63 @@ class TelegramState(QObject):
         self.my_bio = ""
         self._chats_loaded = False
         self._contacts_loaded = False
+        self._contacts_loading = False
+        self._dirty_chats = False
+        self._dirty_contacts = False
+        self._dirty_folders = False
+        self._dirty_user = False
+        self._dirty_msg_chats.clear()
+        self._ui_flush_timer.stop()
+        self._tile_timer.stop()
         ztos.tile_clear()
 
     # ---- TDLib update handling ----
 
+    def _schedule_ui_flush(self, immediate_if_idle: bool = False) -> None:
+        if immediate_if_idle and not self._ui_flush_timer.isActive():
+            if (time.monotonic() - self._last_ui_flush) >= 0.06:
+                self._flush_ui_updates()
+                return
+        if not self._ui_flush_timer.isActive():
+            self._ui_flush_timer.start()
+
+    def _flush_ui_updates(self) -> None:
+        self._last_ui_flush = time.monotonic()
+        if self._dirty_user:
+            self._dirty_user = False
+            self.user_updated.emit()
+        if self._dirty_folders:
+            self._dirty_folders = False
+            self.folders_updated.emit()
+        if self._dirty_contacts:
+            self._dirty_contacts = False
+            self.contacts_updated.emit()
+        if self._dirty_chats:
+            self._dirty_chats = False
+            self.chats_updated.emit()
+        if self._dirty_msg_chats:
+            cids = list(self._dirty_msg_chats)
+            self._dirty_msg_chats.clear()
+            for cid in cids:
+                self.messages_updated.emit(cid)
+
+    def _schedule_live_tile(self) -> None:
+        if not self._tile_timer.isActive():
+            self._tile_timer.start()
+
+    def _on_tdlib_batch(self, events: list) -> None:
+        for ev in events:
+            self._apply_tdlib_update(ev)
+        # Flush immediately for small idle updates; coalesce heavy startup bursts
+        if self._dirty_chats or self._dirty_contacts or self._dirty_folders or self._dirty_user or self._dirty_msg_chats:
+            self._schedule_ui_flush(immediate_if_idle=(len(events) <= 4))
+
     def _on_tdlib_update(self, ev: dict) -> None:
+        self._apply_tdlib_update(ev)
+        if self._dirty_chats or self._dirty_contacts or self._dirty_folders or self._dirty_user or self._dirty_msg_chats:
+            self._flush_ui_updates()
+
+    def _apply_tdlib_update(self, ev: dict) -> None:
         t = ev.get("@type") or ""
         if t == "updateAuthorizationState":
             self._handle_auth_state(ev.get("authorization_state") or {})
@@ -537,15 +609,15 @@ class TelegramState(QObject):
             if uid:
                 self.users[uid] = u
                 if uid == self.me_id:
-                    self.user_updated.emit()
-                self.contacts_updated.emit()
-                self.chats_updated.emit()
+                    self._dirty_user = True
+                self._dirty_contacts = True
+                self._dirty_chats = True
         elif t == "updateUserStatus":
             uid = int(ev.get("user_id") or 0)
             if uid in self.users:
                 self.users[uid]["status"] = ev.get("status") or {}
-                self.contacts_updated.emit()
-                self.chats_updated.emit()
+                self._dirty_contacts = True
+                self._dirty_chats = True
         elif t == "updateUserFullInfo":
             uid = int(ev.get("user_id") or 0)
             info = ev.get("user_full_info") or {}
@@ -553,32 +625,32 @@ class TelegramState(QObject):
                 self.user_full_info[uid] = info
                 if uid == self.me_id:
                     self.my_bio = str((info.get("bio") or {}).get("text") or "")
-                    self.user_updated.emit()
+                    self._dirty_user = True
         elif t == "updateNewChat":
             c = ev.get("chat") or {}
             cid = int(c.get("id") or 0)
             if cid:
                 self.chats[cid] = c
-                self.chats_updated.emit()
-                self._update_live_tile()
+                self._dirty_chats = True
+                self._schedule_live_tile()
         elif t == "updateChatTitle":
             cid = int(ev.get("chat_id") or 0)
             if cid in self.chats:
                 self.chats[cid]["title"] = ev.get("title") or ""
-                self.chats_updated.emit()
+                self._dirty_chats = True
         elif t == "updateChatPhoto":
             cid = int(ev.get("chat_id") or 0)
             if cid in self.chats:
                 self.chats[cid]["photo"] = ev.get("photo")
-                self.chats_updated.emit()
+                self._dirty_chats = True
         elif t == "updateChatLastMessage":
             cid = int(ev.get("chat_id") or 0)
             if cid in self.chats:
                 self.chats[cid]["last_message"] = ev.get("last_message")
                 if "positions" in ev:
                     self.chats[cid]["positions"] = ev.get("positions") or []
-                self.chats_updated.emit()
-                self._update_live_tile()
+                self._dirty_chats = True
+                self._schedule_live_tile()
         elif t == "updateChatPosition":
             cid = int(ev.get("chat_id") or 0)
             pos = ev.get("position")
@@ -591,7 +663,7 @@ class TelegramState(QObject):
                 if str(pos.get("order") or "0") != "0":
                     positions.append(pos)
                 self.chats[cid]["positions"] = positions
-                self.chats_updated.emit()
+                self._dirty_chats = True
         elif t in ("updateChatFolders", "updateChatFilters"):
             raw_folders = ev.get("chat_folders") or ev.get("chat_filters") or []
             parsed: List[dict] = []
@@ -610,44 +682,42 @@ class TelegramState(QObject):
                     "color_id": int(info.get("color_id") if info.get("color_id") is not None else -1),
                 })
             self.chat_folders = parsed
-            for f in parsed:
-                self.load_folder_chats(f["id"], limit=100)
-            self.folders_updated.emit()
-            self.chats_updated.emit()
+            self._dirty_folders = True
+            self._dirty_chats = True
         elif t == "updateChatReadInbox":
             cid = int(ev.get("chat_id") or 0)
             if cid in self.chats:
                 self.chats[cid]["last_read_inbox_message_id"] = int(ev.get("last_read_inbox_message_id") or 0)
                 self.chats[cid]["unread_count"] = int(ev.get("unread_count") or 0)
-                self.chats_updated.emit()
-                self._update_live_tile()
+                self._dirty_chats = True
+                self._schedule_live_tile()
         elif t == "updateChatReadOutbox":
             cid = int(ev.get("chat_id") or 0)
             if cid in self.chats:
                 self.chats[cid]["last_read_outbox_message_id"] = int(ev.get("last_read_outbox_message_id") or 0)
-                self.chats_updated.emit()
+                self._dirty_chats = True
                 if cid in self.open_chat_ids:
-                    self.messages_updated.emit(cid)
+                    self._dirty_msg_chats.add(cid)
         elif t == "updateChatUnreadMentionCount":
             cid = int(ev.get("chat_id") or 0)
             if cid in self.chats:
                 self.chats[cid]["unread_mention_count"] = int(ev.get("unread_mention_count") or 0)
-                self.chats_updated.emit()
+                self._dirty_chats = True
         elif t == "updateChatNotificationSettings":
             cid = int(ev.get("chat_id") or 0)
             if cid in self.chats:
                 self.chats[cid]["notification_settings"] = ev.get("notification_settings") or {}
-                self.chats_updated.emit()
+                self._dirty_chats = True
         elif t == "updateScopeNotificationSettings":
             scope = (ev.get("scope") or {}).get("@type") or ""
             if scope:
                 self.scope_notification_settings[scope] = ev.get("notification_settings") or {}
-                self.chats_updated.emit()
+                self._dirty_chats = True
         elif t == "updateNotificationGroup":
             self._handle_notification_group(ev)
         elif t == "updateNewMessage":
             msg = ev.get("message") or {}
-            self._insert_message(msg, notify_if_unmuted=False)
+            self._insert_message(msg, notify_if_unmuted=False, coalesce=True)
         elif t == "updateMessageContent":
             cid = int(ev.get("chat_id") or 0)
             mid = int(ev.get("message_id") or 0)
@@ -655,7 +725,8 @@ class TelegramState(QObject):
                 if int(m.get("id") or 0) == mid:
                     m["content"] = ev.get("new_content") or m.get("content")
                     break
-            self.messages_updated.emit(cid)
+            if cid in self.open_chat_ids:
+                self._dirty_msg_chats.add(cid)
         elif t == "updateMessageEdited":
             cid = int(ev.get("chat_id") or 0)
             mid = int(ev.get("message_id") or 0)
@@ -663,7 +734,8 @@ class TelegramState(QObject):
                 if int(m.get("id") or 0) == mid:
                     m["edit_date"] = int(ev.get("edit_date") or time.time())
                     break
-            self.messages_updated.emit(cid)
+            if cid in self.open_chat_ids:
+                self._dirty_msg_chats.add(cid)
         elif t == "updateMessageSendSucceeded":
             old_id = int(ev.get("old_message_id") or 0)
             msg = ev.get("message") or {}
@@ -677,16 +749,16 @@ class TelegramState(QObject):
                         replaced = True
                         break
                 if not replaced:
-                    self._insert_message(msg, notify_if_unmuted=False)
+                    self._insert_message(msg, notify_if_unmuted=False, coalesce=True)
                 else:
                     lst.sort(key=lambda m: int(m.get("id") or 0))
-                    self.messages_updated.emit(cid)
+                    self._dirty_msg_chats.add(cid)
         elif t == "updateDeleteMessages":
             cid = int(ev.get("chat_id") or 0)
             ids = {int(x) for x in (ev.get("message_ids") or [])}
             if cid in self.messages and ids:
                 self.messages[cid] = [m for m in self.messages[cid] if int(m.get("id") or 0) not in ids]
-                self.messages_updated.emit(cid)
+                self._dirty_msg_chats.add(cid)
         elif t == "updateChatAction":
             self._handle_chat_action(ev)
         elif t == "updateFile":
@@ -747,8 +819,8 @@ class TelegramState(QObject):
         self._ready_at = time.time()
         self._configure_notifications()
         self.fetch_me()
-        self.load_chats(limit=60)
-        self.load_contacts()
+        self.load_chats(limit=25)
+        QTimer.singleShot(450, lambda: self.load_chats(limit=60) if self.auth_state == "ready" else None)
 
     def _configure_notifications(self) -> None:
         if self.demo_mode or not self.tdlib.is_running:
@@ -864,18 +936,25 @@ class TelegramState(QObject):
             "limit": int(limit),
         })
 
+    def ensure_contacts_loaded(self) -> None:
+        if not self._contacts_loaded and not self._contacts_loading and not self.demo_mode:
+            self.load_contacts()
+
     def load_contacts(self) -> None:
-        if self.demo_mode:
+        if self.demo_mode or not self.tdlib.is_running:
             return
+        self._contacts_loading = True
 
         def on_contacts(ev: dict):
+            self._contacts_loading = False
             if ev.get("@type") == "users":
                 self.contact_ids = [int(uid) for uid in (ev.get("user_ids") or [])]
                 self._contacts_loaded = True
-                for uid in self.contact_ids:
-                    if uid not in self.users:
-                        self.tdlib.send({"@type": "getUser", "user_id": uid})
-                self.contacts_updated.emit()
+                missing = [uid for uid in self.contact_ids if uid not in self.users]
+                for uid in missing[:40]:
+                    self.tdlib.send({"@type": "getUser", "user_id": uid})
+                self._dirty_contacts = True
+                self._schedule_ui_flush(immediate_if_idle=True)
 
         self.tdlib.send({"@type": "getContacts"}, callback=on_contacts)
 
@@ -1289,7 +1368,7 @@ class TelegramState(QObject):
             "action": {"@type": "chatActionTyping"},
         })
 
-    def _insert_message(self, msg: dict, notify_if_unmuted: bool = False) -> None:
+    def _insert_message(self, msg: dict, notify_if_unmuted: bool = False, coalesce: bool = False) -> None:
         cid = int(msg.get("chat_id") or 0)
         mid = int(msg.get("id") or 0)
         if not cid or not mid:
@@ -1309,13 +1388,21 @@ class TelegramState(QObject):
             prev_last = int((self.chats[cid].get("last_message") or {}).get("id") or 0)
             if mid >= prev_last:
                 self.chats[cid]["last_message"] = msg
-                self.chats_updated.emit()
+                if coalesce:
+                    self._dirty_chats = True
+                else:
+                    self.chats_updated.emit()
 
         if cid in self.open_chat_ids and not msg.get("is_outgoing"):
             self.mark_read(cid, [mid])
 
-        self.messages_updated.emit(cid)
-        self._update_live_tile()
+        if coalesce:
+            if cid in self.open_chat_ids:
+                self._dirty_msg_chats.add(cid)
+            self._schedule_live_tile()
+        else:
+            self.messages_updated.emit(cid)
+            self._schedule_live_tile()
 
     # ---- Typing / Recording action indicator ----
 

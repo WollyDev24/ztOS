@@ -15,10 +15,12 @@ import os
 import secrets
 import stat
 import threading
+import time
 import uuid
-from typing import Any, Callable, Dict, Optional, Tuple
+from collections import deque
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 import ztos
 
@@ -78,8 +80,18 @@ def _read_json_file(path: str) -> dict:
     return {}
 
 
+def _read_bundled_credentials() -> dict:
+    """Load optional build-time credentials bundled inside the app archive."""
+    try:
+        raw = ztos.resource("credentials.json")
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def load_api_credentials(store: Optional[ztos.Store] = None) -> Tuple[int, str, str]:
-    """Load (api_id, api_hash, tdjson_path_hint) from env, config files, or store."""
+    """Load (api_id, api_hash, tdjson_path_hint) from env, config files, store, or bundle."""
     api_id = 0
     api_hash = ""
     tdjson_hint = os.environ.get("ZTOS_TDJSON_PATH", "").strip() or os.environ.get("TDJSON_PATH", "").strip()
@@ -128,6 +140,18 @@ def load_api_credentials(store: Optional[ztos.Store] = None) -> Tuple[int, str, 
         shash = str(store.get("api_hash") or "").strip()
         if sid > 0 and shash:
             return sid, shash, tdjson_hint
+
+    # 4. Build-time bundled credentials (gitignored apps/telegram/credentials.json)
+    bundled = _read_bundled_credentials()
+    if not tdjson_hint and isinstance(bundled.get("tdjson_path"), str):
+        tdjson_hint = bundled["tdjson_path"].strip()
+    try:
+        bid = int(bundled.get("api_id") or 0)
+    except (TypeError, ValueError):
+        bid = 0
+    bhash = str(bundled.get("api_hash") or "").strip()
+    if bid > 0 and bhash:
+        return bid, bhash, tdjson_hint
 
     return 0, "", tdjson_hint
 
@@ -281,11 +305,16 @@ class TdJsonBinding:
 
 
 class TdlibWorker(QObject):
-    """Owns the TDLib client and dispatches updates/responses off a worker thread."""
+    """Owns the TDLib client and dispatches updates/responses in time-budgeted batches."""
 
+    events_batch_received = Signal(list)
     update_received = Signal(dict)
     response_received = Signal(str, dict)
     worker_error = Signal(str)
+    _wakeup = Signal()
+
+    _DRAIN_MAX_EVENTS = 64
+    _DRAIN_BUDGET_S = 0.008
 
     def __init__(
         self,
@@ -303,6 +332,14 @@ class TdlibWorker(QObject):
         self._send_lock = threading.Lock()
         self._cb_lock = threading.Lock()
         self._callbacks: Dict[str, Callable[[Dict[str, Any]], None]] = {}
+        self._pending_lock = threading.Lock()
+        self._pending: deque = deque()
+        self._wakeup_pending = False
+        self._drain_timer = QTimer(self)
+        self._drain_timer.setSingleShot(True)
+        self._drain_timer.setInterval(8)
+        self._drain_timer.timeout.connect(self._drain_pending)
+        self._wakeup.connect(self._drain_pending, Qt.QueuedConnection)
         self.response_received.connect(self._dispatch_callback)
 
     @property
@@ -335,6 +372,7 @@ class TdlibWorker(QObject):
         if not self._running and self._binding is None:
             return
         self._running = False
+        self._drain_timer.stop()
         binding = self._binding
         if binding is not None:
             try:
@@ -348,6 +386,9 @@ class TdlibWorker(QObject):
         if binding is not None:
             binding.destroy()
         self._binding = None
+        with self._pending_lock:
+            self._pending.clear()
+            self._wakeup_pending = False
         with self._cb_lock:
             self._callbacks.clear()
 
@@ -383,18 +424,47 @@ class TdlibWorker(QObject):
         if cb is not None:
             cb(event)
 
+    def _drain_pending(self) -> None:
+        deadline = time.monotonic() + self._DRAIN_BUDGET_S
+        batch: List[Dict[str, Any]] = []
+        has_more = False
+        with self._pending_lock:
+            self._wakeup_pending = False
+            while self._pending and len(batch) < self._DRAIN_MAX_EVENTS:
+                batch.append(self._pending.popleft())
+                if time.monotonic() >= deadline:
+                    break
+            has_more = bool(self._pending)
+
+        if batch:
+            updates: List[Dict[str, Any]] = []
+            for event in batch:
+                extra = event.get("@extra")
+                if extra is not None:
+                    self._dispatch_callback(str(extra), event)
+                else:
+                    updates.append(event)
+            if updates:
+                self.events_batch_received.emit(updates)
+
+        if has_more and self._running:
+            self._drain_timer.start()
+
     def _loop(self) -> None:
         while self._running and self._binding is not None:
             try:
-                event = self._binding.receive(1.0)
+                event = self._binding.receive(0.5)
             except Exception as e:
                 if self._running:
                     self.worker_error.emit(f"TDLib receive error: {e}")
                 break
             if not event:
                 continue
-            extra = event.get("@extra")
-            if extra is not None:
-                self.response_received.emit(str(extra), event)
-            else:
-                self.update_received.emit(event)
+            should_wake = False
+            with self._pending_lock:
+                self._pending.append(event)
+                if not self._wakeup_pending:
+                    self._wakeup_pending = True
+                    should_wake = True
+            if should_wake:
+                self._wakeup.emit()
