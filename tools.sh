@@ -26,7 +26,9 @@ On-Demand Apps:
 Phone Dev:
   push [args...]                 Build & push ztMETRO to phone (e.g. --shell-only --start)
   push-store                     Build & install ztstore + ztos-apps on phone
+  push-desktop                   Build & install Desktop Mode + Desktop app on phone
   mirror [args...]               Mirror phone screen (scripts/s8p-mirror.sh)
+  desktop [args...]              Launch Desktop Mode over USB-C (scripts/s8p-desktop.sh)
 
 Environment overrides:
   ZT_TARGET (dreamlte)  ZT_USER (ztos)  ZT_PW (ztos)  PHONE (172.16.42.1)
@@ -146,6 +148,104 @@ cmd_mirror() {
 	"$ROOT/scripts/s8p-mirror.sh" "$@"
 }
 
+cmd_desktop() {
+	"$ROOT/scripts/s8p-desktop.sh" "$@"
+}
+
+cmd_push_desktop() {
+	local user="${ZT_USER:-ztos}"
+	local pw="${ZT_PW:-ztos}"
+	local phone="${PHONE:-172.16.42.1}"
+	local askpass="$ROOT/sdk/bin/ztos-askpass"
+	[ -x "$askpass" ] || { echo "Missing askpass helper: $askpass" >&2; exit 1; }
+
+	local ssh_opts=(
+		-o StrictHostKeyChecking=no
+		-o UserKnownHostsFile=/dev/null
+		-o LogLevel=ERROR
+		-o ConnectTimeout=10
+		-o NumberOfPasswordPrompts=1
+	)
+
+	local phone_py
+	phone_py=$(ZTOS_PASSWORD="$pw" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force DISPLAY="${DISPLAY:-:0}" \
+		setsid -w ssh "${ssh_opts[@]}" "$user@$phone" \
+		'python3 -c "import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")"')
+
+	echo "Building os.ztos.desktop (aarch64, Python $phone_py)..."
+	local built_bin
+	built_bin=$(PYTHONPATH="$ROOT/sdk" python3 - "$ROOT" "$phone_py" <<'PY'
+import sys
+from pathlib import Path
+from ztos_sdk import cli as sdk
+root = Path(sys.argv[1])
+pyver = sys.argv[2]
+proj = sdk.find_project(str(root / "os" / "apps" / "desktop"))
+out = sdk.build(proj, "aarch64", python=pyver)
+print(out)
+PY
+	)
+
+	local stage
+	stage=$(mktemp -d)
+	trap 'rm -rf "$stage"' RETURN
+	mkdir -p \
+		"$stage/usr/local/lib/ztos/apps" \
+		"$stage/usr/local/share/applications" \
+		"$stage/usr/local/share/icons/hicolor/scalable/apps" \
+		"$stage/usr/local/bin" \
+		"$stage/usr/local/sbin" \
+		"$stage/etc/systemd/system" \
+		"$stage/etc/polkit-1/rules.d" \
+		"$stage/etc/firefox/policies" \
+		"$stage/etc/sysctl.d" \
+		"$stage/etc/security/limits.d"
+
+	install -m755 "$built_bin" "$stage/usr/local/lib/ztos/apps/os.ztos.desktop"
+	install -m644 "$ROOT/os/apps/desktop/icon.svg" "$stage/usr/local/share/icons/hicolor/scalable/apps/os.ztos.desktop.svg"
+	cat > "$stage/usr/local/share/applications/os.ztos.desktop.desktop" <<'DESK'
+[Desktop Entry]
+Type=Application
+Name=Desktop
+Comment=Desktop mode over USB-C (KDE Plasma & LXQt)
+Exec=/usr/local/lib/ztos/apps/os.ztos.desktop
+Icon=/usr/local/share/icons/hicolor/scalable/apps/os.ztos.desktop.svg
+Terminal=false
+StartupWMClass=ztos.os.ztos.desktop
+Categories=System;
+DESK
+
+	install -m755 "$ROOT/os/overlay/usr/local/bin/ztos-desktop" "$stage/usr/local/bin/ztos-desktop"
+	install -m755 "$ROOT/os/overlay/usr/local/sbin/ztos-desktop-pkg" "$stage/usr/local/sbin/ztos-desktop-pkg"
+	install -m644 "$ROOT/os/overlay/usr/local/share/applications/ztos-exit-desktop.desktop" "$stage/usr/local/share/applications/ztos-exit-desktop.desktop"
+	install -m644 "$ROOT/os/overlay/etc/systemd/system/ztos-desktop-install@.service" "$stage/etc/systemd/system/"
+	install -m644 "$ROOT/os/overlay/etc/systemd/system/ztos-desktop-remove@.service" "$stage/etc/systemd/system/"
+	install -m644 "$ROOT/os/overlay/etc/polkit-1/rules.d/50-ztos-desktop.rules" "$stage/etc/polkit-1/rules.d/"
+	install -m644 "$ROOT/os/overlay/etc/firefox/policies/policies.json" "$stage/etc/firefox/policies/"
+	install -m644 "$ROOT/os/overlay/etc/sysctl.d/95-ztos-zram.conf" "$stage/etc/sysctl.d/"
+	install -m644 "$ROOT/os/overlay/etc/security/limits.d/50-ztos-desktop.conf" "$stage/etc/security/limits.d/"
+
+	echo "Installing Desktop Mode on $user@$phone..."
+	tar -C "$stage" --owner=0 --group=0 -czf - \
+		usr/local/lib/ztos/apps/os.ztos.desktop \
+		usr/local/share/applications/os.ztos.desktop.desktop \
+		usr/local/share/applications/ztos-exit-desktop.desktop \
+		usr/local/share/icons/hicolor/scalable/apps/os.ztos.desktop.svg \
+		usr/local/bin/ztos-desktop \
+		usr/local/sbin/ztos-desktop-pkg \
+		etc/systemd/system/ztos-desktop-install@.service \
+		etc/systemd/system/ztos-desktop-remove@.service \
+		etc/polkit-1/rules.d/50-ztos-desktop.rules \
+		etc/firefox/policies/policies.json \
+		etc/sysctl.d/95-ztos-zram.conf \
+		etc/security/limits.d/50-ztos-desktop.conf | \
+		ZTOS_PASSWORD="$pw" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force DISPLAY="${DISPLAY:-:0}" \
+		setsid -w ssh "${ssh_opts[@]}" "$user@$phone" \
+		"set -e; d=\$(mktemp -d /tmp/ztos-desktop-stage.XXXXXX); trap 'rm -rf \"\$d\"' EXIT; tar -xz -C \"\$d\"; echo $(printf '%q' "$pw") | sudo -S sh -c 'install -Dm755 \"\$1/usr/local/lib/ztos/apps/os.ztos.desktop\" /usr/local/lib/ztos/apps/os.ztos.desktop && install -Dm644 \"\$1/usr/local/share/applications/os.ztos.desktop.desktop\" /usr/local/share/applications/os.ztos.desktop.desktop && install -Dm644 \"\$1/usr/local/share/applications/ztos-exit-desktop.desktop\" /usr/local/share/applications/ztos-exit-desktop.desktop && install -Dm644 \"\$1/usr/local/share/icons/hicolor/scalable/apps/os.ztos.desktop.svg\" /usr/local/share/icons/hicolor/scalable/apps/os.ztos.desktop.svg && install -Dm755 \"\$1/usr/local/bin/ztos-desktop\" /usr/local/bin/ztos-desktop && install -Dm755 \"\$1/usr/local/sbin/ztos-desktop-pkg\" /usr/local/sbin/ztos-desktop-pkg && install -Dm644 \"\$1/etc/systemd/system/ztos-desktop-install@.service\" /etc/systemd/system/ztos-desktop-install@.service && install -Dm644 \"\$1/etc/systemd/system/ztos-desktop-remove@.service\" /etc/systemd/system/ztos-desktop-remove@.service && install -Dm644 \"\$1/etc/polkit-1/rules.d/50-ztos-desktop.rules\" /etc/polkit-1/rules.d/50-ztos-desktop.rules && install -Dm644 \"\$1/etc/firefox/policies/policies.json\" /etc/firefox/policies/policies.json && install -Dm644 \"\$1/etc/sysctl.d/95-ztos-zram.conf\" /etc/sysctl.d/95-ztos-zram.conf && install -Dm644 \"\$1/etc/security/limits.d/50-ztos-desktop.conf\" /etc/security/limits.d/50-ztos-desktop.conf && (sysctl -p /etc/sysctl.d/95-ztos-zram.conf >/dev/null 2>&1 || true) && systemctl daemon-reload && /usr/local/sbin/ztos-desktop-pkg sync-hidden' _ \"\$d\""
+
+	echo "Done: Desktop Mode & os.ztos.desktop installed on $phone."
+}
+
 cmd_version() {
 	local vf="$ROOT/VERSION"
 	if [ $# -eq 0 ]; then
@@ -170,8 +270,10 @@ interactive_menu() {
 	echo "  8) Push ztstore + ztos-apps to phone"
 	echo "  9) Mirror phone screen"
 	echo " 10) Show / edit VERSION"
+	echo " 11) Push Desktop Mode + Desktop app to phone"
+	echo " 12) Launch Desktop Mode over USB-C"
 	echo "  0) Exit"
-	printf "\nChoose [0-10]: "
+	printf "\nChoose [0-12]: "
 	read -r choice
 
 	case "$choice" in
@@ -219,6 +321,12 @@ interactive_menu() {
 			printf "New VERSION (leave empty to keep): "; read -r nv
 			[ -n "$nv" ] && cmd_version "$nv"
 			;;
+		11)
+			cmd_push_desktop
+			;;
+		12)
+			cmd_desktop
+			;;
 		0|"")
 			exit 0
 			;;
@@ -246,7 +354,9 @@ case "$cmd" in
 	apps-release) cmd_apps_release "$@" ;;
 	push)         cmd_push "$@" ;;
 	push-store)   cmd_push_store "$@" ;;
+	push-desktop) cmd_push_desktop "$@" ;;
 	mirror)       cmd_mirror "$@" ;;
+	desktop)      cmd_desktop "$@" ;;
 	version)      cmd_version "$@" ;;
 	help|-h|--help) usage ;;
 	*)
