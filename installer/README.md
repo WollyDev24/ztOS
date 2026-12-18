@@ -1,6 +1,6 @@
 # Installing ztOS
 
-This guide installs **ztOS BETA-1.3**. The release version is recorded in the
+This guide installs **ztOS 0.3.0**. The release version is recorded in the
 repository's `VERSION` file.
 
 ztOS is a phone operating system: the ztMETRO shell on Arch Linux ARM, with

@@ -1,6 +1,6 @@
 # ztOS for the Galaxy S8 & S8+
 
-**BETA-1.3** — the ztOS GSI (0.2.3) with ztOSIAL, and the Samsung Galaxy S8
+**0.3.0** — the ztOS GSI (0.3.0) with ztOSIAL, and the Samsung Galaxy S8
 (SM-G950F / `dreamlte`) & S8+ (SM-G955F / `dream2lte`) device layers. What changed in each release:
 [CHANGELOG.md](CHANGELOG.md).
 
