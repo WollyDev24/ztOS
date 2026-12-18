@@ -154,7 +154,7 @@ def build_apps(stage: Path, arch: str = "aarch64"):
     out.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(SDK))
     from ztos_sdk import cli as sdk
-    projects = (OS / "apps" / "welcome", OS / "apps" / "updates", ROOT / "apps" / "music")
+    projects = (OS / "apps" / "welcome", OS / "apps" / "updates", OS / "apps" / "desktop", ROOT / "apps" / "music")
     for project in projects:
         p = sdk.find_project(str(project))
         python = "%d.%d" % sys.version_info[:2]
@@ -367,7 +367,7 @@ install -d "$S/lib/ztos"
 install -m644 "$SRC"/sdk/runtime/ztos/*.py "$S/lib/ztos/"
 ch python3 -m compileall -q /etc/skel/.local/share/ztos/lib > /dev/null || true
 
-step "installing ztOS's apps (Welcome, Updates, Music)"
+step "installing ztOS's apps (Welcome, Updates, Desktop, Music)"
 install -d "$R/usr/local/lib/ztos/apps" "$R/usr/local/share/applications" "$R/usr/local/share/icons/hicolor/scalable/apps"
 for f in "$STAGEDIR"/apps/*.desktop; do
 	id=$(basename "$f" .desktop)

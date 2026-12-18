@@ -1,0 +1,9 @@
+[app]
+id = "os.ztos.desktop"
+name = "Desktop"
+caps = "DESKTOP"
+version = "1.0.0"
+entry = "main.py"
+icon = "icon.svg"
+description = "Desktop mode over USB-C (KDE Plasma & LXQt)"
+performance = "eco"
