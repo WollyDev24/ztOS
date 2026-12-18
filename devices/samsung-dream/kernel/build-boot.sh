@@ -104,6 +104,8 @@ import re, sys
 src, dst = sys.argv[1], sys.argv[2]
 text = open(src).read()
 text = text.replace('Samsung Galaxy S8+', 'Samsung Galaxy S8')
+text = text.replace('dream2lte/SM-G955F', 'dreamlte/SM-G950F')
+text = text.replace('SM-G955F', 'SM-G950F')
 text = text.replace('"samsung,dream2lte"', '"samsung,dreamlte"')
 text = text.replace('charge-full-design-microamp-hours = <3500000>;',
                     'charge-full-design-microamp-hours = <3000000>;')
