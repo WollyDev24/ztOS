@@ -25,6 +25,30 @@
       ]
     },
     {
+      "id": "telegram",
+      "desktop_id": "com.zerone.telegram",
+      "name": "Telegram",
+      "version": "1.0.0",
+      "summary": "Native Metro Telegram client for ztOS",
+      "author": "WollyDev24",
+      "licence": "GPL-2.0-or-later",
+      "source": "https://github.com/WollyDev24/ztOS/tree/main/apps/telegram",
+      "permissions": ["network", "notifications", "audio"],
+      "type": "sdk",
+      "dir": "apps/telegram",
+      "icon": "icon.svg",
+      "exec": "com.zerone.telegram",
+      "wm_class": "ztos.com.zerone.telegram",
+      "categories": "Network;Chat;",
+      "binaries": ["com.zerone.telegram"],
+      "optional_binaries": ["libtdjson.so"],
+      "services": [],
+      "data_dirs": [
+        "~/.local/share/ztos/data/com.zerone.telegram",
+        "~/.cache/ztos/com.zerone.telegram"
+      ]
+    },
+    {
       "id": "youtube",
       "desktop_id": "ztyoutube",
       "name": "YouTube",

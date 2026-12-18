@@ -79,7 +79,7 @@ From the Galaxy S8+ (SM-G955F) running this fork, taken on the phone with
 | `installer/` | `ztos`, the installer: builds ztOS, installs it in QEMU or on a PC, builds the S8/S8+ TWRP `.zip` |
 | `os/` | what makes the system ztOS: its packages, files (identity, session, updater, default tiles, fonts) and apps (Welcome, Updates) |
 | `ztmetro/` | the shell, its toolkit (ZrnMetroCore), the apps written with it (Settings, ZrnDevTest, Phone, Messaging, People, Gallery) and the system daemons |
-| `apps/` | standalone apps (Music preinstalled; Discord, YouTube, and KDE Connect downloadable on demand via App Store or `ztos-apps`) |
+| `apps/` | standalone apps (Music preinstalled; Discord, Telegram, YouTube, and KDE Connect downloadable on demand via App Store or `ztos-apps`) |
 | `sdk/` | the ztOS SDK: apps in Python and Qt ([sdk/README.md](sdk/README.md)) |
 | `android/`, `prebuilts/` | Android app support (Waydroid, ATL) and the ztOS Android runtime; the wallpapers and sounds |
 | `rootfs/` | every phone's system files (USB link, first boot, fallbacks) |
@@ -164,7 +164,7 @@ notes say what. **Not started**: nothing yet.
 | Shell | ztMETRO: Start, tiles, app list, search, lock screen | Works | Windows Phone 8.1's look and motion |
 | Shell | App switcher, action centre, notifications | Works | |
 | Shell | Haptics | Works | |
-| Apps | Settings, ZrnDevTest, Gallery, the app list; on-demand Discord, YouTube, KDE Connect | Works | Native Metro apps; chip names come from the device manifest (`ztOSIAL Device1.Soc, .Gpu`); optional apps install via `ztstore` / `ztos-apps` |
+| Apps | Settings, ZrnDevTest, Gallery, the app list; on-demand Discord, Telegram, YouTube, KDE Connect | Works | Native Metro apps; chip names come from the device manifest (`ztOSIAL Device1.Soc, .Gpu`); optional apps install via `ztstore` / `ztos-apps` |
 | System | Installer (`installer/ztos`) | Works | Builds shrunk `root.img` and TWRP-flashable `ztos-<target>.zip` for S8/S8+; QEMU builds, installs and boots |
 | SDK | ztOS SDK (apps in Python and Qt) | Works | |
 | Emulator | ztOS in QEMU | Partial | Boots and runs; slow, because the phone is fully emulated |

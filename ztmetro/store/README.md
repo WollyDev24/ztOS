@@ -8,7 +8,7 @@ categories and pacman groups, and **installed** shows updates and your apps.
 There is also search across both sources, a details page, and installing,
 removing and building from the AUR.
 
-**ztOS apps** merges on-demand first-party ztOS apps (Discord, YouTube,
+**ztOS apps** merges on-demand first-party ztOS apps (Discord, Telegram, YouTube,
 KDE Connect via `ztos-apps` from GitHub Releases) with what the `zrn store`
 offers: built from source at an approved commit and signed. `zrn store`
 (zrn-sdk) reads the signed index, trusting only

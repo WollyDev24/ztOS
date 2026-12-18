@@ -58,6 +58,8 @@ apps/youtube/ztyoutube
 apps/youtube/ztyoutube-login
 apps/kdeconnect/ztconnect
 apps/kdeconnect/ztconnectd
+apps/telegram/config.json
+apps/telegram/libtdjson.so
 
 # Windows Phone UI sounds (from the OS Sound Kit): Microsoft's audio, not ours to
 # redistribute; copied onto the phone locally, kept out of the public repository
@@ -86,3 +88,6 @@ ztmetro/sound/ztsound
 score/tools/scoremm
 ztmetro/osial/ztosial
 upload-sf.sh
+
+# self notes :3
+changes_tg.md

@@ -1,0 +1,16 @@
+[app]
+id = "com.zerone.telegram"
+name = "Telegram"
+caps = "TELEGRAM"
+version = "1.0.0"
+entry = "main.py"
+icon = "icon.svg"
+description = "Native Metro Telegram client for ztOS"
+performance = "normal"
+
+[build]
+include = ["**/*.py", "**/*.svg", "**/*.png", "**/*.json"]
+exclude = ["tests/**", "config.json", "libtdjson.so"]
+
+[device]
+host = "ztos@172.16.42.1"
